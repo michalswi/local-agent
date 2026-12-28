@@ -90,6 +90,10 @@ AGENT_CONCURRENT_FILES=5 ./local-agent --dir (...) --interactive
 
 **Web UI:** Opens automatically at http://localhost:5050 by default — use `--ui-port <port>` to change it, or `--https <cert.pem>` to serve it over HTTPS instead (the PEM file must contain both the certificate and private key) — see [API.md](API.md) for the full REST API reference.
 
+The Web UI listens on the loopback interface only and rejects requests for other host names or from other websites. To reach it from another machine, use an SSH tunnel (`ssh -L 5050:127.0.0.1:5050 <host>`).
+
+The terminal and Web UI share one session: conversation history, model, focus, directory, scan results and the running analysis. Only one analysis runs at a time, and each file's answer appears in the Web UI as soon as it is ready.
+
 **Commands:** `help`, `model <name>`, `rescan`, `stats`, `files`, `focus <path>`, `clear`, `quit`
 
 **Navigation:** `↑/↓` scroll, `Enter` send

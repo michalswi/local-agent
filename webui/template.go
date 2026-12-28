@@ -472,6 +472,13 @@ const htmlTemplate = `<!DOCTYPE html>
 
         .spinner.thinking { border-top-color: var(--reasoning-color); }
 
+        #partialResults {
+            display: flex;
+            flex-direction: column;
+            gap: 0.4rem;
+            color: var(--text-primary);
+        }
+
         @keyframes spin { to { transform: rotate(360deg); } }
         @keyframes msgIn {
             from { opacity: 0; transform: translateY(6px); }
@@ -800,7 +807,7 @@ const htmlTemplate = `<!DOCTYPE html>
         let isProcessing = false;
         let isThinkingModel = false;
         let sessionPromptDirty = false;
-        let _runStartTime = 0;
+        let _revision = null; // history revision last loaded
         let _processingViaPoll = false; // true when processing detected via status poll (refresh/other tab)
         let sessionPromptActiveOnServer = false;
         let sessionPromptAttachedFileName = '';
@@ -899,6 +906,7 @@ const htmlTemplate = `<!DOCTYPE html>
                         stopButton.disabled = false;
                         messageInput.disabled = true;
                         dirButton.disabled = true;
+                        clearButton.disabled = true;
                         if (!document.getElementById('loading')) {
                             showLoading();
                         }
@@ -922,9 +930,6 @@ const htmlTemplate = `<!DOCTYPE html>
                             const colonIdx = st.indexOf(': ');
                             updateLoadingText(st.startsWith('Reviewed ') && colonIdx !== -1 ? st.substring(0, colonIdx) : st);
                         }
-                        if (data.progress.runStartMs && !_runStartTime) {
-                            _runStartTime = data.progress.runStartMs;
-                        }
                     }
                 } else if (_processingViaPoll && wasProcessingViaPoll) {
                     // Analysis finished, detected via poll
@@ -935,30 +940,74 @@ const htmlTemplate = `<!DOCTYPE html>
                     stopButton.textContent = 'Stop';
                     messageInput.disabled = false;
                     dirButton.disabled = false;
+                    clearButton.disabled = false;
                     _activeFiles.clear();
                     _doneFiles.clear();
-                    _runStartTime = 0;
                     _renderActiveList();
                     hideLoading();
                     await loadMessages();
                     forceScrollToBottom();
+                }
+
+                // The terminal UI writes to the same history.
+                if (data.revision !== _revision && (!isProcessing || _processingViaPoll)) {
+                    // An empty list means the request failed; retry on the next poll.
+                    if ((await loadMessages()).length) _revision = data.revision;
+                }
+                if (data.progress) {
+                    showPartialResults(data.progress);
                 }
             } catch (error) {
                 console.error('Failed to load status:', error);
             }
         }
 
-        // Load initial messages
+        // Bring the chat in line with the server history. Only new messages are
+        // appended, so collapsed sections stay as the user left them.
         async function loadMessages() {
             try {
                 const response = await fetch('/api/messages');
                 const messages = await response.json();
-                chatContainer.innerHTML = '';
-                messages.forEach(msg => addMessage(msg.role, msg.content, msg.timestamp, msg.reviewSummary || null));
+                const keys = messages.map(msg => msg.role + '|' + msg.timestamp);
+                let shown = Array.from(chatContainer.querySelectorAll(':scope > [data-key]'));
+                const matches = i => !!shown[i] && shown[i].dataset.key === keys[i];
+                if (keys.every((_, i) => matches(i))) return messages; // nothing new
+                if (!shown.every((_, i) => matches(i))) shown = [];    // history was cleared
+
+                // Remove outdated bubbles, including ones added locally before the server had them.
+                const loading = document.getElementById('loading');
+                Array.from(chatContainer.children).forEach(el => {
+                    if (el !== loading && !shown.includes(el)) el.remove();
+                });
+                for (let i = shown.length; i < messages.length; i++) {
+                    const msg = messages[i];
+                    addMessage(msg.role, msg.content, msg.timestamp, msg.reviewSummary || null).dataset.key = keys[i];
+                }
+                if (loading) chatContainer.appendChild(loading);
                 forceScrollToBottom();
+                return messages;
             } catch (error) {
                 console.error('Failed to load messages:', error);
+                return [];
             }
+        }
+
+        // Show each file's answer as soon as it is ready; the final message replaces them.
+        function showPartialResults(progress) {
+            const box = document.getElementById('partialResults');
+            if (!box || !progress.results) return;
+            if (box.dataset.run !== String(progress.runStartMs)) {
+                box.innerHTML = '';
+                box.dataset.run = progress.runStartMs;
+            }
+            progress.results.slice(box.childElementCount).forEach(function(result) {
+                const follow = _nearBottom();
+                const bubble = document.createElement('div');
+                bubble.className = 'message assistant';
+                renderContent('=== ' + result.name + ' ===\n' + result.content, bubble);
+                box.appendChild(bubble);
+                if (follow) forceScrollToBottom();
+            });
         }
 
         function updateSessionPromptState(message, isError) {
@@ -1089,7 +1138,7 @@ const htmlTemplate = `<!DOCTYPE html>
             const BT = String.fromCharCode(96);
             const inlineCodeRe = new RegExp(BT + '([^' + BT + ']+)' + BT, 'g');
             function esc(s) {
-                return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+                return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
             }
             // Exposed globally so PDF table-cell processing can reuse it
             window.mdInline = function mdInline(s) {
@@ -1100,7 +1149,10 @@ const htmlTemplate = `<!DOCTYPE html>
                 s = s.replace(/__(.+?)__/g, '<strong>$1</strong>');
                 s = s.replace(/\*(.+?)\*/g, '<em>$1</em>');
                 s = s.replace(/_([^_]+)_/g, '<em>$1</em>');
-                s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
+                // Model output is untrusted: only link schemes that cannot run script.
+                s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, function(_, label, url) {
+                    return /^(https?:|mailto:)/i.test(url) ? '<a href="' + url + '">' + label + '</a>' : label + ' (' + url + ')';
+                });
                 return s;
             };
             window.mdToHtml = function mdToHtml(md) {
@@ -1545,6 +1597,7 @@ const htmlTemplate = `<!DOCTYPE html>
             wrapper.appendChild(messageDiv);
             wrapper.appendChild(timeDiv);
             chatContainer.appendChild(wrapper);
+            return wrapper;
         }
 
         // Show loading indicator
@@ -1554,6 +1607,7 @@ const htmlTemplate = `<!DOCTYPE html>
             loadingDiv.id = 'loading';
             const innerContent =
                 '<div style="display:flex;flex-direction:column;gap:0.4rem;flex:1;min-width:0">' +
+                    '<div id="partialResults"></div>' +
                     '<div style="display:flex;align-items:center;gap:0.5rem">' +
                         '<div class="spinner' + (isThinkingModel ? ' thinking' : '') + '"></div>' +
                         '<span id="loadingText">Analyzing...</span>' +
@@ -1568,25 +1622,6 @@ const htmlTemplate = `<!DOCTYPE html>
 
         const _activeFiles = new Map(); // name -> start timestamp (ms)
         const _doneFiles = new Map();   // name -> elapsed string
-
-        function _buildReviewSummary() {
-            const count = _doneFiles.size;
-            if (count === 0) return null;
-            const wallSec = (Date.now() - _runStartTime) / 1000;
-            let sumSec = 0;
-            _doneFiles.forEach(function(elapsed) {
-                sumSec += parseFloat(elapsed) || 0;
-            });
-            function fmtDur(sec) {
-                if (sec < 60) return sec.toFixed(1) + 's';
-                const m = Math.floor(sec / 60);
-                const s = Math.round(sec % 60);
-                return m + 'm ' + s + 's';
-            }
-            return '\u2713 ' + count + ' file' + (count > 1 ? 's' : '') +
-                ' reviewed \u00b7 ' + fmtDur(wallSec) + ' wall \u00b7 ' +
-                fmtDur(sumSec) + ' LLM';
-        }
 
         function _renderActiveList() {
             const ul = document.getElementById('activeFileList');
@@ -1663,7 +1698,6 @@ const htmlTemplate = `<!DOCTYPE html>
             _activeFiles.clear();
             _doneFiles.clear();
             _renderActiveList();
-            _runStartTime = Date.now();
 
             // Add user message
             addMessage('user', message, new Date().toISOString());
@@ -1694,6 +1728,7 @@ const htmlTemplate = `<!DOCTYPE html>
                         _doneFiles.set(name, elapsed);
                     }
                     _renderActiveList();
+                    loadStatus(); // fetches the finished file's result
                 } else if (e.data.startsWith('Reviewed ')) {
                     // "Reviewed N/M: filename" — update progress text (strip filename, it's already in the list)
                     _renderActiveList();
@@ -1720,21 +1755,20 @@ const htmlTemplate = `<!DOCTYPE html>
                 evtSource.close();
                 hideLoading();
 
-                const reviewSummary = _buildReviewSummary();
+                const history = await loadMessages();
 
-                if (data.success && data.message) {
-                    addMessage(data.message.role, data.message.content, data.message.timestamp, reviewSummary);
-                    scrollToBottom();
-                    
+                if (data.success) {
                     // Reload status in case focus or other settings changed
                     await loadStatus();
                 } else {
                     const errText = data.error || 'Unknown error';
+                    const last = history[history.length - 1];
                     if (errText.toLowerCase().includes('stop')) {
                         addMessage('assistant', '⏹️ Request stopped.', new Date().toISOString());
-                    } else {
+                    } else if (!last || last.content !== '❌ Error: ' + errText) {
                         addMessage('assistant', '❌ Error: ' + errText, new Date().toISOString());
                     }
+                    forceScrollToBottom();
                 }
             } catch (error) {
                 hideLoading();
@@ -1842,9 +1876,8 @@ const htmlTemplate = `<!DOCTYPE html>
                 const data = await response.json();
                 closeDirModal();
 
-                if (data.success && data.message) {
-                    addMessage(data.message.role, data.message.content, data.message.timestamp);
-                    scrollToBottom();
+                if (data.success) {
+                    await loadMessages();
                     await loadStatus();
                 } else {
                     addMessage('assistant', '\u274c ' + (data.error || 'Failed to change directory'), new Date().toISOString());
@@ -1922,10 +1955,8 @@ const htmlTemplate = `<!DOCTYPE html>
             messageInput.focus();
         })();
 
-        // Auto-refresh status every 5 seconds
-        setInterval(loadStatus, 5000);
-        // Fast poll while a run is in progress via reconnected view (refresh / other tab)
-        setInterval(function() { if (_processingViaPoll) loadStatus(); }, 2000);
+        // Poll for changes made in the terminal UI or another tab
+        setInterval(loadStatus, 2000);
         // Re-render active file list every second so elapsed seconds tick live
         setInterval(function() { if (_activeFiles.size > 0) _renderActiveList(); }, 1000);
     </script>

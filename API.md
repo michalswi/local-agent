@@ -4,6 +4,10 @@ This document describes the Web UI REST API exposed by **local-agent** when runn
 
 The server listens on `http://localhost:5050` by default (use `--ui-port <port>` to change it). Pass `--https <cert.pem>` (a PEM file containing both the certificate and private key) to serve it over `https://localhost:<port>` instead — in that case, use `curl -k` or `--cacert` for the examples below if the certificate is self-signed.
 
+It binds to `127.0.0.1` only. Requests whose `Host` is not `localhost` or a loopback address, or whose `Origin` (when sent) does not match `Host`, get `403 Forbidden`. A reverse proxy in front of it must therefore rewrite both headers.
+
+The session is shared with the terminal UI: history, model, focus, directory, scan results and the running analysis.
+
 ---
 
 ## Endpoints
@@ -29,7 +33,8 @@ Returns the current agent status.
   "sessionPrompt": "",
   "hasSessionPrompt": false,
   "isThinking": false,
-  "isProcessing": false
+  "isProcessing": false,
+  "revision": 3
 }
 ```
 
@@ -42,8 +47,9 @@ Returns the current agent status.
 | `sessionPrompt` | string | Active per-session prompt instructions (omitted when not set) |
 | `hasSessionPrompt` | boolean | Whether a session prompt is currently applied |
 | `isThinking` | boolean | Whether the active model is a thinking/reasoning model (Qwen3.5/Gemma4) |
-| `isProcessing` | boolean | Whether an analysis run is currently in progress |
-| `progress` | object | Live per-file progress snapshot, present only while `isProcessing` is true (`active`, `done`, `statusText`, `runStartMs`) |
+| `isProcessing` | boolean | Whether an analysis run (from either UI) is currently in progress |
+| `revision` | number | Changes whenever the conversation history does |
+| `progress` | object | Live progress snapshot, present only while `isProcessing` is true (`active`, `done`, `results`, `statusText`, `runStartMs`). `results` lists `{name, content}` for each finished file |
 
 ---
 
@@ -73,7 +79,7 @@ Returns the full conversation history.
 
 ### `POST /api/chat`
 
-Sends a message or command. Returns the assistant's response.
+Sends a message or command. Returns the assistant's response. A question sent while another analysis is running is refused with `400` (`analysis is already running`).
 
 **Request**
 
@@ -143,7 +149,7 @@ Triggers a directory rescan. Updates the file list without restarting the agent.
 
 ### `POST /api/focus`
 
-Sets or clears the focused file. When a focus is active, only that file is included in LLM analysis.
+Sets or clears the focused file. When a focus is active, only that file is included in LLM analysis. `path` is a scanned file's relative path, or a file name that is unique in the scan; anything else is refused with `400` and leaves the focus unchanged.
 
 **Request — set focus**
 
