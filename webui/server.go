@@ -224,6 +224,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				Role:          "assistant",
 				Content:       content,
 				ReviewSummary: reviewSummary,
+				FileSpeeds:    s.state.FileSpeeds(),
 			})
 
 			if analysisResp != nil && strings.TrimSpace(analysisResp.Response) != "" {
@@ -242,6 +243,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		Role:          "assistant",
 		Content:       analysisResp.Response,
 		ReviewSummary: s.buildReviewSummary(),
+		FileSpeeds:    s.state.FileSpeeds(),
 	})
 
 	s.saveSession(userInput, analysisResp)
@@ -587,8 +589,8 @@ func (s *Server) processQuestion(ctx context.Context, question string, files []*
 
 	// sendDone publishes the file's result before announcing it, so a client
 	// reacting to DONE finds it in the status.
-	sendDone := func(name, body string) {
-		elapsed := s.state.FileFinished(name, body)
+	sendDone := func(name, body, speed string) {
+		elapsed := s.state.FileFinished(name, body, speed)
 		if progressCh != nil {
 			select {
 			case progressCh <- fmt.Sprintf("DONE:%s:%s", name, elapsed):
@@ -615,6 +617,7 @@ func (s *Server) processQuestion(ctx context.Context, question string, files []*
 		response string
 		thinking string
 		tokens   int
+		speed    string
 		err      error
 	}
 
@@ -630,7 +633,7 @@ func (s *Server) processQuestion(ctx context.Context, question string, files []*
 			if err != nil {
 				return fileResult{idx: idx, name: file.RelPath, err: err}
 			}
-			return fileResult{idx: idx, name: file.RelPath, response: resp.Response, thinking: resp.ThinkingContent, tokens: resp.TokensUsed}
+			return fileResult{idx: idx, name: file.RelPath, response: resp.Response, thinking: resp.ThinkingContent, tokens: resp.TokensUsed, speed: session.FormatSpeed(resp)}
 		}
 
 		content := analyzerEngine.PrepareForLLM([]*types.FileInfo{file}, s.cfg.Agent.TokenLimit)
@@ -648,7 +651,7 @@ func (s *Server) processQuestion(ctx context.Context, question string, files []*
 		if err != nil {
 			return fileResult{idx: idx, name: file.RelPath, err: err}
 		}
-		return fileResult{idx: idx, name: file.RelPath, response: resp.Response, thinking: resp.ThinkingContent, tokens: resp.TokensUsed}
+		return fileResult{idx: idx, name: file.RelPath, response: resp.Response, thinking: resp.ThinkingContent, tokens: resp.TokensUsed, speed: session.FormatSpeed(resp)}
 	}
 
 	results := make([]fileResult, len(validFiles))
@@ -670,7 +673,7 @@ func (s *Server) processQuestion(ctx context.Context, question string, files []*
 				break
 			}
 			sendProgress(i+1, len(validFiles), file.RelPath)
-			sendDone(file.RelPath, session.FormatResult(results[i].response, results[i].thinking, results[i].err))
+			sendDone(file.RelPath, session.FormatResult(results[i].response, results[i].thinking, results[i].err), results[i].speed)
 			for _, line := range strings.Split(results[i].thinking, "\n") {
 				if strings.TrimSpace(line) != "" {
 					sendThinkLine(line)
@@ -697,7 +700,7 @@ func (s *Server) processQuestion(ctx context.Context, question string, files []*
 					}
 					sendThinking(j.file.RelPath)
 					result := processFile(j.idx, j.file)
-					sendDone(j.file.RelPath, session.FormatResult(result.response, result.thinking, result.err))
+					sendDone(j.file.RelPath, session.FormatResult(result.response, result.thinking, result.err), result.speed)
 					for _, line := range strings.Split(result.thinking, "\n") {
 						if strings.TrimSpace(line) != "" {
 							sendThinkLine(line)

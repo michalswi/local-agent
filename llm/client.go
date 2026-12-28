@@ -56,6 +56,7 @@ type ChatResponse struct {
 	TotalDuration   int64 `json:"total_duration,omitempty"`
 	PromptEvalCount int   `json:"prompt_eval_count,omitempty"`
 	EvalCount       int   `json:"eval_count,omitempty"`
+	EvalDuration    int64 `json:"eval_duration,omitempty"` // nanoseconds
 }
 
 // OllamaClient implements Client for Ollama
@@ -324,6 +325,8 @@ func (c *OllamaClient) AnalyzeThinkingWithContext(ctx context.Context, task stri
 		Model:           response.Model,
 		TokensUsed:      response.PromptEvalCount + response.EvalCount,
 		Duration:        time.Since(startTime),
+		OutputTokens:    response.EvalCount,
+		OutputDuration:  time.Duration(response.EvalDuration),
 	}, nil
 }
 
@@ -396,10 +399,12 @@ func (c *OllamaClient) AnalyzeWithContext(ctx context.Context, task string, file
 
 	// Build analysis response
 	analysisResp := &types.AnalysisResponse{
-		Response:   response.Message.Content,
-		Model:      response.Model,
-		TokensUsed: response.PromptEvalCount + response.EvalCount,
-		Duration:   time.Since(startTime),
+		Response:       response.Message.Content,
+		Model:          response.Model,
+		TokensUsed:     response.PromptEvalCount + response.EvalCount,
+		Duration:       time.Since(startTime),
+		OutputTokens:   response.EvalCount,
+		OutputDuration: time.Duration(response.EvalDuration),
 	}
 
 	return analysisResp, nil

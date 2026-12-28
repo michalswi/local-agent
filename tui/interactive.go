@@ -532,10 +532,15 @@ func (m InteractiveModel) processQuestion(ctx context.Context, finish func(), qu
 		var details strings.Builder
 
 		// Show per-file token usage if available
+		speeds := m.state.FileSpeeds()
 		if len(result.FileTokens) > 0 {
 			details.WriteString("📊 Token usage per file:\n")
 			for file, tokens := range result.FileTokens {
-				details.WriteString(fmt.Sprintf("   %s: %d tokens\n", file, tokens))
+				details.WriteString(fmt.Sprintf("   %s: %d tokens", file, tokens))
+				if speed := speeds[file]; speed != "" {
+					details.WriteString("  •  " + speed)
+				}
+				details.WriteString("\n")
 			}
 			details.WriteString(fmt.Sprintf("\n⏱️  Total duration: %.2fs", result.Duration.Seconds()))
 		} else {
@@ -543,9 +548,10 @@ func (m InteractiveModel) processQuestion(ctx context.Context, finish func(), qu
 		}
 
 		m.state.Append(session.Message{
-			Role:    "assistant",
-			Content: response.String(),
-			Details: details.String(),
+			Role:       "assistant",
+			Content:    response.String(),
+			Details:    details.String(),
+			FileSpeeds: speeds,
 		})
 
 		record := &sessionlog.Record{
@@ -897,7 +903,7 @@ func (m InteractiveModel) processBatchForInteractive(ctx context.Context, client
 		} else {
 			body = session.FormatResult(response.Response, response.ThinkingContent, nil)
 		}
-		m.state.FileFinished(name, body)
+		m.state.FileFinished(name, body, session.FormatSpeed(response))
 	}()
 
 	// Large files with multiple chunks are analyzed chunk-by-chunk to avoid sending

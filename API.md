@@ -49,7 +49,7 @@ Returns the current agent status.
 | `isThinking` | boolean | Whether the active model is a thinking/reasoning model (Qwen3.5/Gemma4) |
 | `isProcessing` | boolean | Whether an analysis run (from either UI) is currently in progress |
 | `revision` | number | Changes whenever the conversation history does |
-| `progress` | object | Live progress snapshot, present only while `isProcessing` is true (`active`, `done`, `results`, `statusText`, `runStartMs`). `results` lists `{name, content}` for each finished file |
+| `progress` | object | Live progress snapshot, present only while `isProcessing` is true (`active`, `done`, `results`, `statusText`, `runStartMs`). `results` lists `{name, content, speed}` for each finished file |
 
 ---
 
@@ -74,6 +74,8 @@ Returns the full conversation history.
 | `role` | string | `"user"` or `"assistant"` |
 | `content` | string | Message text |
 | `timestamp` | string | ISO 8601 timestamp |
+| `reviewSummary` | string | File count and timing of an analysis (omitted otherwise) |
+| `fileSpeeds` | object | File name → generation speed, e.g. `"23.4 tok/s"` (omitted when Ollama reports no timing) |
 
 ---
 

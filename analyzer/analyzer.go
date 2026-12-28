@@ -331,8 +331,8 @@ func (a *Analyzer) AnalyzeLargeFile(ctx context.Context, client *llm.OllamaClien
 
 	var chunkAnswers []string
 	var thinkingParts []string
-	var totalTokens int
-	var totalDuration time.Duration
+	var totalTokens, outputTokens int
+	var totalDuration, outputDuration time.Duration
 	model := ""
 
 	for _, chunk := range file.Chunks {
@@ -360,6 +360,8 @@ func (a *Analyzer) AnalyzeLargeFile(ctx context.Context, client *llm.OllamaClien
 		}
 		totalTokens += resp.TokensUsed
 		totalDuration += resp.Duration
+		outputTokens += resp.OutputTokens
+		outputDuration += resp.OutputDuration
 		if model == "" {
 			model = resp.Model
 		}
@@ -371,6 +373,8 @@ func (a *Analyzer) AnalyzeLargeFile(ctx context.Context, client *llm.OllamaClien
 		Model:           model,
 		TokensUsed:      totalTokens,
 		Duration:        totalDuration,
+		OutputTokens:    outputTokens,
+		OutputDuration:  outputDuration,
 	}, nil
 }
 

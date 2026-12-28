@@ -106,6 +106,8 @@ The terminal and Web UI share one session: conversation history, model, focus, d
 - **Wall time** — real-world elapsed time from when you pressed Send until the answer arrived. This drops when files are processed concurrently.
 - **LLM time** — sum of each file's individual LLM duration, added up regardless of whether files ran sequentially or in parallel. It reflects total model compute, not clock time, so it doesn't shrink with concurrency (e.g. 4 files running in parallel, each taking 2 min, still add up to 8 min LLM time even though wall time is only ~2 min).
 
+**Tokens per second:** each file's header shows its generation speed (e.g. `23.4 tok/s`): output tokens divided by generation time, as reported by Ollama. Large files are averaged over their parts. With concurrent files, each value is that request's own speed.
+
 **Dir button:** In Web UI, click **Dir** (next to Stop) to change the working directory at runtime — overrides the `--dir` flag. The directory is rescanned immediately and the file count updates in the header.
 
 **Clear button:** In Web UI, click **Clear** (next to Dir) to delete all visible chat messages, after a confirmation prompt.

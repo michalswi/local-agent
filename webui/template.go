@@ -205,6 +205,12 @@ const htmlTemplate = `<!DOCTYPE html>
 
         .file-analysis-block summary::-webkit-details-marker { display: none; }
 
+        .file-speed {
+            margin-left: auto;
+            font-weight: 400;
+            color: var(--text-secondary);
+        }
+
         .file-analysis-content {
             display: flex;
             flex-direction: column;
@@ -981,7 +987,7 @@ const htmlTemplate = `<!DOCTYPE html>
                 });
                 for (let i = shown.length; i < messages.length; i++) {
                     const msg = messages[i];
-                    addMessage(msg.role, msg.content, msg.timestamp, msg.reviewSummary || null).dataset.key = keys[i];
+                    addMessage(msg.role, msg.content, msg.timestamp, msg.reviewSummary || null, msg.fileSpeeds).dataset.key = keys[i];
                 }
                 if (loading) chatContainer.appendChild(loading);
                 forceScrollToBottom();
@@ -1004,7 +1010,7 @@ const htmlTemplate = `<!DOCTYPE html>
                 const follow = _nearBottom();
                 const bubble = document.createElement('div');
                 bubble.className = 'message assistant';
-                renderContent('=== ' + result.name + ' ===\n' + result.content, bubble);
+                renderContent('=== ' + result.name + ' ===\n' + result.content, bubble, { [result.name]: result.speed });
                 box.appendChild(bubble);
                 if (follow) forceScrollToBottom();
             });
@@ -1419,8 +1425,8 @@ const htmlTemplate = `<!DOCTYPE html>
         }
 
         // Render assistant message content with per-file grouping for responses that
-        // use "=== file ===" separators.
-        function renderContent(content, container) {
+        // use "=== file ===" separators. speeds maps file names to generation speed.
+        function renderContent(content, container, speeds) {
             const parsed = splitFileAnalysisSections(content);
 
             if (!parsed.sections.length) {
@@ -1440,6 +1446,13 @@ const htmlTemplate = `<!DOCTYPE html>
 
                 const summary = document.createElement('summary');
                 summary.textContent = '\uD83D\uDCC4 ' + section.name;
+                if (speeds && Object.hasOwn(speeds, section.name) && speeds[section.name]) {
+                    const speed = document.createElement('span');
+                    speed.className = 'file-speed';
+                    speed.title = 'Output tokens per second, as reported by Ollama';
+                    speed.textContent = speeds[section.name];
+                    summary.appendChild(speed);
+                }
 
                 const body = document.createElement('div');
                 body.className = 'file-analysis-content';
@@ -1461,7 +1474,7 @@ const htmlTemplate = `<!DOCTYPE html>
         }
 
         // Add message to chat
-        function addMessage(role, content, timestamp, reviewSummary) {
+        function addMessage(role, content, timestamp, reviewSummary, fileSpeeds) {
             // Wrapper keeps bubble + timestamp together
             const wrapper = document.createElement('div');
             wrapper.style.cssText = 'display:flex;flex-direction:column;' + (role === 'user' ? 'align-items:flex-end;' : 'align-items:flex-start;');
@@ -1474,7 +1487,7 @@ const htmlTemplate = `<!DOCTYPE html>
             contentDiv.className = 'message-content';
 
             if (role === 'assistant') {
-                renderContent(content, contentDiv);
+                renderContent(content, contentDiv, fileSpeeds);
             } else {
                 const div = document.createElement('div');
                 div.className = 'message-text';
@@ -1560,6 +1573,7 @@ const htmlTemplate = `<!DOCTYPE html>
                         '.file-analysis-block{border:1px solid #d1d1d6;border-radius:11px;overflow:hidden;margin:4px 0;break-before:page;page-break-before:always;}' +
                         '.file-analysis-block:first-of-type{break-before:auto;page-break-before:auto;}' +
                         '.file-analysis-block summary{padding:0.5rem 0.7rem;font-size:0.84rem;font-weight:600;background:#e5e5ea;color:#1c1c1e;cursor:pointer;}' +
+                        '.file-speed{float:right;font-weight:400;color:#6c6c70;}' +
                         '.file-analysis-content{padding:0.62rem 0.7rem;display:flex;flex-direction:column;gap:0.5rem;}' +
                         '.md-table-wrap{overflow-x:auto;border:1px solid #d1d1d6;border-radius:10px;}' +
                         '.md-table{width:100%;border-collapse:collapse;font-size:0.875rem;}' +

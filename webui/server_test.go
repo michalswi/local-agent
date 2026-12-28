@@ -97,7 +97,7 @@ func TestResultsArePublishedPerFile(t *testing.T) {
 				return
 			}
 		}
-		io.WriteString(w, `{"model":"test","message":{"role":"assistant","content":"answer"}}`)
+		io.WriteString(w, `{"model":"test","message":{"role":"assistant","content":"answer"},"eval_count":50,"eval_duration":2000000000}`)
 	}))
 	defer ollama.Close()
 	t.Setenv("HOME", t.TempDir()) // session log
@@ -118,7 +118,7 @@ func TestResultsArePublishedPerFile(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if got := state.Progress().Results[0]; got.Name != "a.go" || got.Content != "answer" {
+	if got := state.Progress().Results[0]; got.Name != "a.go" || got.Content != "answer" || got.Speed != "25.0 tok/s" {
 		t.Errorf("first result = %+v", got)
 	}
 
@@ -133,4 +133,10 @@ func TestResultsArePublishedPerFile(t *testing.T) {
 
 	close(release)
 	<-done
+
+	messages := state.Messages()
+	speeds := messages[len(messages)-1].FileSpeeds
+	if speeds["a.go"] != "25.0 tok/s" || speeds["b.go"] != "25.0 tok/s" {
+		t.Errorf("speeds on the answer = %v", speeds)
+	}
 }

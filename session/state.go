@@ -27,12 +27,15 @@ type Message struct {
 	Timestamp     time.Time `json:"timestamp"`
 	ReviewSummary string    `json:"reviewSummary,omitempty"`
 	Details       string    `json:"-"` // terminal-only footer (token usage, timing)
+
+	FileSpeeds map[string]string `json:"fileSpeeds,omitempty"` // file name → generation speed
 }
 
 // FileResult is the answer for one file of the current run.
 type FileResult struct {
 	Name    string `json:"name"`
 	Content string `json:"content"`
+	Speed   string `json:"speed,omitempty"`
 }
 
 // Progress is the live state of the current run.
@@ -313,7 +316,7 @@ func (s *State) FileStarted(name string) {
 
 // FileFinished records a file of the current run and returns its elapsed time.
 // An empty content means there is no result to show.
-func (s *State) FileFinished(name, content string) string {
+func (s *State) FileFinished(name, content, speed string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -325,7 +328,7 @@ func (s *State) FileFinished(name, content string) string {
 	delete(s.progress.Active, name)
 	s.progress.Done[name] = elapsedStr
 	if content != "" {
-		s.progress.Results = append(s.progress.Results, FileResult{Name: name, Content: content})
+		s.progress.Results = append(s.progress.Results, FileResult{Name: name, Content: content, Speed: speed})
 	}
 	s.notifyLocked()
 	return elapsedStr
@@ -348,6 +351,29 @@ func (s *State) Progress() Progress {
 	p.Done = maps.Clone(p.Done)
 	p.Results = slices.Clone(p.Results)
 	return p
+}
+
+// FileSpeeds returns the generation speed of each file of the current run.
+func (s *State) FileSpeeds() map[string]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	speeds := make(map[string]string)
+	for _, result := range s.progress.Results {
+		if result.Speed != "" {
+			speeds[result.Name] = result.Speed
+		}
+	}
+	return speeds
+}
+
+// FormatSpeed renders the generation speed of an answer. It is empty when Ollama
+// reported no timing.
+func FormatSpeed(resp *types.AnalysisResponse) string {
+	if resp == nil || resp.OutputTokens <= 0 || resp.OutputDuration <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%.1f tok/s", float64(resp.OutputTokens)/resp.OutputDuration.Seconds())
 }
 
 // FormatResult renders one file's answer. It is empty for a cancelled request.
