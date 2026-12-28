@@ -18,39 +18,19 @@ import (
 	"local-agent/analyzer"
 	"local-agent/config"
 	"local-agent/filter"
-	"local-agent/llm"
+	"local-agent/session"
 	"local-agent/sessionlog"
 	"local-agent/types"
 )
 
 // Server represents the web UI server
 type Server struct {
-	directory     string
-	model         string
-	endpoint      string
-	scanResult    *types.ScanResult
-	focusedPath   string
-	sessionPrompt string
+	state         *session.State
 	cfg           *config.Config
-	llmClient     *llm.OllamaClient
-	messages      []Message
-	mu            sync.RWMutex
+	sessionPrompt string
+	mu            sync.RWMutex // guards sessionPrompt
 	progressCh    chan string
 	progressMu    sync.Mutex
-	progSnap      ProgressSnapshot
-	progSnapMu    sync.RWMutex
-	runMu         sync.Mutex
-	runCancel     context.CancelFunc
-	runActiveID   uint64
-	nextRunID     uint64
-}
-
-// Message represents a chat message
-type Message struct {
-	Role          string    `json:"role"`
-	Content       string    `json:"content"`
-	Timestamp     time.Time `json:"timestamp"`
-	ReviewSummary string    `json:"reviewSummary,omitempty"`
 }
 
 // ChatRequest represents an incoming chat message
@@ -65,20 +45,10 @@ type SessionPromptRequest struct {
 
 // ChatResponse represents a chat response
 type ChatResponse struct {
-	Success  bool      `json:"success"`
-	Message  *Message  `json:"message,omitempty"`
-	Error    string    `json:"error,omitempty"`
-	Messages []Message `json:"messages,omitempty"`
-}
-
-// ProgressSnapshot holds the live state of a running analysis so that
-// refreshed or newly-opened browser tabs can reconstruct the progress view
-// without an active SSE connection.
-type ProgressSnapshot struct {
-	Active     map[string]int64  `json:"active"` // name → Unix start ms
-	Done       map[string]string `json:"done"`   // name → elapsed string
-	StatusText string            `json:"statusText"`
-	RunStartMs int64             `json:"runStartMs"`
+	Success  bool              `json:"success"`
+	Message  *session.Message  `json:"message,omitempty"`
+	Error    string            `json:"error,omitempty"`
+	Messages []session.Message `json:"messages,omitempty"`
 }
 
 // StatusResponse represents the current status
@@ -90,64 +60,54 @@ type StatusResponse struct {
 	SessionPrompt    string            `json:"sessionPrompt,omitempty"`
 	HasSessionPrompt bool              `json:"hasSessionPrompt"`
 	IsThinking       bool              `json:"isThinking"`
+	ThinkingEnabled  bool              `json:"thinkingEnabled"`
 	IsProcessing     bool              `json:"isProcessing"`
-	Progress         *ProgressSnapshot `json:"progress,omitempty"`
+	Revision         uint64            `json:"revision"`
+	Progress         *session.Progress `json:"progress,omitempty"`
 }
 
 // NewServer creates a new web UI server
-func NewServer(directory, model, endpoint string, scanResult *types.ScanResult, cfg *config.Config, llmClient *llm.OllamaClient, focusedPath string) *Server {
-	s := &Server{
-		directory:   directory,
-		model:       model,
-		endpoint:    endpoint,
-		scanResult:  scanResult,
-		focusedPath: focusedPath,
-		cfg:         cfg,
-		llmClient:   llmClient,
-		messages:    make([]Message, 0),
-	}
-
-	// Add welcome message
-	s.messages = append(s.messages, Message{
-		Role: "assistant",
-		Content: fmt.Sprintf("🤖 Interactive mode started!\n\nScanned: %s\nFiles found: %d\nModel: %s\n\nToken Limit: %d\nConcurrent Files: %d\nTemperature: %.2f\n\nType your questions or commands.",
-			directory, scanResult.TotalFiles, model, cfg.Agent.TokenLimit, cfg.Agent.ConcurrentFiles, cfg.LLM.Temperature),
-		Timestamp: time.Now(),
-	})
-
-	return s
+func NewServer(state *session.State, cfg *config.Config) *Server {
+	return &Server{state: state, cfg: cfg}
 }
 
-// Start starts the web server. If httpsCertFile is non-empty, it must point to a
-// PEM file containing both the certificate and private key, and the server is
-// exposed over HTTPS; otherwise it serves plain HTTP.
+// Start starts the web server on the loopback interface. If httpsCertFile is
+// non-empty, it must point to a PEM file containing both the certificate and
+// private key, and the server is exposed over HTTPS; otherwise it serves plain HTTP.
 func (s *Server) Start(port int, httpsCertFile string) error {
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	if httpsCertFile != "" {
+		log.Printf("🌐 Web UI available at https://localhost:%d\n", port)
+		return http.ListenAndServeTLS(addr, httpsCertFile, httpsCertFile, s.handler())
+	}
+	log.Printf("🌐 Web UI available at http://localhost:%d\n", port)
+	return http.ListenAndServe(addr, s.handler())
+}
+
+func (s *Server) handler() http.Handler {
+	mux := http.NewServeMux()
+
 	// Serve embedded static files
 	staticFS, err := fs.Sub(StaticFiles, "webstatic")
 	if err != nil {
 		log.Printf("Warning: failed to access embedded static files: %v", err)
 	} else {
-		http.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
+		mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
 	}
 
-	http.HandleFunc("/", s.handleIndex)
-	http.HandleFunc("/api/chat", s.handleChat)
-	http.HandleFunc("/api/status", s.handleStatus)
-	http.HandleFunc("/api/messages", s.handleMessages)
-	http.HandleFunc("/api/rescan", s.handleRescan)
-	http.HandleFunc("/api/focus", s.handleFocus)
-	http.HandleFunc("/api/session-prompt", s.handleSessionPrompt)
-	http.HandleFunc("/api/progress", s.handleProgress)
-	http.HandleFunc("/api/stop", s.handleStop)
-	http.HandleFunc("/api/changedir", s.handleChangeDir)
+	mux.HandleFunc("/", s.handleIndex)
+	mux.HandleFunc("/api/chat", s.handleChat)
+	mux.HandleFunc("/api/status", s.handleStatus)
+	mux.HandleFunc("/api/messages", s.handleMessages)
+	mux.HandleFunc("/api/rescan", s.handleRescan)
+	mux.HandleFunc("/api/focus", s.handleFocus)
+	mux.HandleFunc("/api/session-prompt", s.handleSessionPrompt)
+	mux.HandleFunc("/api/progress", s.handleProgress)
+	mux.HandleFunc("/api/stop", s.handleStop)
+	mux.HandleFunc("/api/changedir", s.handleChangeDir)
+	mux.HandleFunc("/api/thinking", s.handleThinking)
 
-	addr := fmt.Sprintf(":%d", port)
-	if httpsCertFile != "" {
-		log.Printf("🌐 Web UI available at https://localhost%s\n", addr)
-		return http.ListenAndServeTLS(addr, httpsCertFile, httpsCertFile, nil)
-	}
-	log.Printf("🌐 Web UI available at http://localhost%s\n", addr)
-	return http.ListenAndServe(addr, nil)
+	return localOnly(mux)
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -158,37 +118,25 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	sessionPrompt := strings.TrimSpace(s.sessionPrompt)
-	defer s.mu.RUnlock()
+	s.mu.RUnlock()
 
-	processing := s.isProcessing()
+	model := s.state.Model()
 	status := StatusResponse{
-		Directory:        s.directory,
-		Model:            s.model,
-		TotalFiles:       s.scanResult.TotalFiles,
-		FocusedPath:      s.focusedPath,
+		Directory:        s.state.Directory(),
+		Model:            model,
+		TotalFiles:       s.state.ScanResult().TotalFiles,
+		FocusedPath:      s.state.Focus(),
 		SessionPrompt:    sessionPrompt,
 		HasSessionPrompt: sessionPrompt != "",
-		IsThinking:       llm.IsThinkingModel(s.model),
-		IsProcessing:     processing,
+		IsThinking:       s.state.Client().Thinking(),
+		ThinkingEnabled:  s.state.ThinkingEnabled(),
+		IsProcessing:     s.state.Running(),
+		Revision:         s.state.Revision(),
 	}
 
-	if processing {
-		s.progSnapMu.RLock()
-		active := make(map[string]int64, len(s.progSnap.Active))
-		for k, v := range s.progSnap.Active {
-			active[k] = v
-		}
-		done := make(map[string]string, len(s.progSnap.Done))
-		for k, v := range s.progSnap.Done {
-			done[k] = v
-		}
-		status.Progress = &ProgressSnapshot{
-			Active:     active,
-			Done:       done,
-			StatusText: s.progSnap.StatusText,
-			RunStartMs: s.progSnap.RunStartMs,
-		}
-		s.progSnapMu.RUnlock()
+	if status.IsProcessing {
+		progress := s.state.Progress()
+		status.Progress = &progress
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -196,11 +144,16 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(s.messages)
+	json.NewEncoder(w).Encode(s.state.Messages())
+}
+
+func sendMessage(w http.ResponseWriter, msg session.Message) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(ChatResponse{
+		Success: true,
+		Message: &msg,
+	})
 }
 
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
@@ -221,79 +174,36 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Add user message
-	s.mu.Lock()
-	s.messages = append(s.messages, Message{
-		Role:      "user",
-		Content:   userInput,
-		Timestamp: time.Now(),
-	})
-	s.mu.Unlock()
-
 	// Handle special commands
 	if response := s.handleCommand(userInput); response != "" {
-		s.mu.Lock()
-		msg := Message{
-			Role:      "assistant",
-			Content:   response,
-			Timestamp: time.Now(),
+		// "clear" must not leave its own bubble behind in the emptied history.
+		if !strings.EqualFold(userInput, "clear") {
+			s.state.Append(session.Message{Role: "user", Content: userInput})
 		}
-		s.messages = append(s.messages, msg)
-		s.mu.Unlock()
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(ChatResponse{
-			Success: true,
-			Message: &msg,
-		})
+		sendMessage(w, s.state.Reply(response))
 		return
 	}
 
-	// Get active files
-	activeFiles := s.getActiveFiles()
+	activeFiles := s.state.ActiveFiles()
 	if len(activeFiles) == 0 {
-		msg := Message{
-			Role:      "assistant",
-			Content:   "⚠️  No files available for analysis.",
-			Timestamp: time.Now(),
-		}
-		s.mu.Lock()
-		s.messages = append(s.messages, msg)
-		s.mu.Unlock()
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(ChatResponse{
-			Success: true,
-			Message: &msg,
-		})
+		s.state.Append(session.Message{Role: "user", Content: userInput})
+		sendMessage(w, s.state.Reply("⚠️  No files available for analysis."))
 		return
 	}
 
-	// Process question
-	s.progressMu.Lock()
-	s.progressCh = make(chan string, 100)
-	s.progressMu.Unlock()
-
-	s.progSnapMu.Lock()
-	s.progSnap = ProgressSnapshot{
-		Active:     make(map[string]int64),
-		Done:       make(map[string]string),
-		RunStartMs: time.Now().UnixMilli(),
-	}
-	s.progSnapMu.Unlock()
-
-	ctx, runID, err := s.beginRun(r.Context())
+	// The run is not tied to the request context, so that an HTTP disconnect
+	// (browser refresh) does not cancel it; only the Stop button does.
+	ctx, finish, err := s.state.BeginRun()
 	if err != nil {
-		s.progressMu.Lock()
-		if s.progressCh != nil {
-			close(s.progressCh)
-			s.progressCh = nil
-		}
-		s.progressMu.Unlock()
 		sendError(w, err.Error())
 		return
 	}
-	defer s.endRun(runID)
+	defer finish()
+	s.state.Append(session.Message{Role: "user", Content: userInput})
+
+	s.progressMu.Lock()
+	s.progressCh = make(chan string, 100)
+	s.progressMu.Unlock()
 
 	analysisResp, err := s.processQuestion(ctx, userInput, activeFiles)
 
@@ -309,52 +219,38 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			content := "⏹️ Analysis stopped."
 			var reviewSummary string
 			if analysisResp != nil && strings.TrimSpace(analysisResp.Response) != "" {
-				reviewSummary = s.buildReviewSummary(analysisResp)
+				reviewSummary = s.buildReviewSummary()
 				content = fmt.Sprintf("⏹️ Analysis stopped early — showing results for the files completed so far.\n%s", analysisResp.Response)
 			}
-			msg := Message{
+			msg := s.state.Append(session.Message{
 				Role:          "assistant",
 				Content:       content,
-				Timestamp:     time.Now(),
 				ReviewSummary: reviewSummary,
-			}
-			s.mu.Lock()
-			s.messages = append(s.messages, msg)
-			s.mu.Unlock()
+				FileSpeeds:    s.state.FileSpeeds(),
+			})
 
 			if analysisResp != nil && strings.TrimSpace(analysisResp.Response) != "" {
 				s.saveSession(userInput, analysisResp)
 			}
 
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(ChatResponse{
-				Success: true,
-				Message: &msg,
-			})
+			sendMessage(w, msg)
 			return
 		}
+		s.state.Reply(fmt.Sprintf("❌ Error: %v", err))
 		sendError(w, err.Error())
 		return
 	}
 
-	msg := Message{
+	msg := s.state.Append(session.Message{
 		Role:          "assistant",
 		Content:       analysisResp.Response,
-		Timestamp:     time.Now(),
-		ReviewSummary: s.buildReviewSummary(analysisResp),
-	}
-
-	s.mu.Lock()
-	s.messages = append(s.messages, msg)
-	s.mu.Unlock()
+		ReviewSummary: s.buildReviewSummary(),
+		FileSpeeds:    s.state.FileSpeeds(),
+	})
 
 	s.saveSession(userInput, analysisResp)
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(ChatResponse{
-		Success: true,
-		Message: &msg,
-	})
+	sendMessage(w, msg)
 }
 
 func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
@@ -363,62 +259,13 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.stopProcessing() {
+	if s.state.Stop() {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(ChatResponse{Success: true})
 		return
 	}
 
 	sendError(w, "No active analysis to stop")
-}
-
-func (s *Server) beginRun(parent context.Context) (context.Context, uint64, error) {
-	s.runMu.Lock()
-	defer s.runMu.Unlock()
-
-	if s.runCancel != nil {
-		return nil, 0, fmt.Errorf("analysis is already running")
-	}
-
-	// Use context.Background() so that an HTTP disconnect (browser refresh)
-	// does not cancel the running analysis. The Stop button cancels via
-	// stopProcessing() which calls cancel() directly.
-	_ = parent
-	ctx, cancel := context.WithCancel(context.Background())
-	s.nextRunID++
-	s.runActiveID = s.nextRunID
-	s.runCancel = cancel
-
-	return ctx, s.runActiveID, nil
-}
-
-func (s *Server) endRun(runID uint64) {
-	s.runMu.Lock()
-	defer s.runMu.Unlock()
-
-	if s.runActiveID == runID {
-		s.runCancel = nil
-		s.runActiveID = 0
-	}
-}
-
-func (s *Server) stopProcessing() bool {
-	s.runMu.Lock()
-	cancel := s.runCancel
-	s.runMu.Unlock()
-
-	if cancel != nil {
-		cancel()
-		return true
-	}
-
-	return false
-}
-
-func (s *Server) isProcessing() bool {
-	s.runMu.Lock()
-	defer s.runMu.Unlock()
-	return s.runCancel != nil
 }
 
 func (s *Server) handleChangeDir(w http.ResponseWriter, r *http.Request) {
@@ -451,32 +298,15 @@ func (s *Server) handleChangeDir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mu.Lock()
-	s.directory = newDir
-	s.focusedPath = ""
-	s.mu.Unlock()
-
-	scanResult, err := s.performRescan()
+	scanResult, err := s.performRescan(newDir)
 	if err != nil {
 		sendError(w, fmt.Sprintf("Scan failed: %v", err))
 		return
 	}
 
-	s.mu.Lock()
-	s.scanResult = scanResult
-	msg := Message{
-		Role:      "assistant",
-		Content:   fmt.Sprintf("📂 Directory changed to: %s\n\nFiles found: %d\nFiltered: %d", newDir, scanResult.TotalFiles, scanResult.FilteredFiles),
-		Timestamp: time.Now(),
-	}
-	s.messages = append(s.messages, msg)
-	s.mu.Unlock()
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(ChatResponse{
-		Success: true,
-		Message: &msg,
-	})
+	s.state.ClearFocus()
+	s.state.SetScan(newDir, scanResult)
+	sendMessage(w, s.state.Reply(fmt.Sprintf("📂 Directory changed to: %s\n\nFiles found: %d\nFiltered: %d", newDir, scanResult.TotalFiles, scanResult.FilteredFiles)))
 }
 
 func (s *Server) handleRescan(w http.ResponseWriter, r *http.Request) {
@@ -485,27 +315,30 @@ func (s *Server) handleRescan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	scanResult, err := s.performRescan()
+	scanResult, dropped, err := s.rescan()
 	if err != nil {
 		sendError(w, fmt.Sprintf("Rescan failed: %v", err))
 		return
 	}
 
-	s.mu.Lock()
-	s.scanResult = scanResult
-	msg := Message{
-		Role:      "assistant",
-		Content:   fmt.Sprintf("✅ Rescan complete!\n\nFiles found: %d\nFiltered: %d", scanResult.TotalFiles, scanResult.FilteredFiles),
-		Timestamp: time.Now(),
-	}
-	s.messages = append(s.messages, msg)
-	s.mu.Unlock()
+	sendMessage(w, s.state.Reply(fmt.Sprintf("✅ Rescan complete!\n\nFiles found: %d\nFiltered: %d%s", scanResult.TotalFiles, scanResult.FilteredFiles, droppedFocusNote(dropped))))
+}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(ChatResponse{
-		Success: true,
-		Message: &msg,
-	})
+// rescan re-reads the current directory and shares the result with both UIs.
+func (s *Server) rescan() (*types.ScanResult, string, error) {
+	directory := s.state.Directory()
+	scanResult, err := s.performRescan(directory)
+	if err != nil {
+		return nil, "", err
+	}
+	return scanResult, s.state.SetScan(directory, scanResult), nil
+}
+
+func droppedFocusNote(path string) string {
+	if path == "" {
+		return ""
+	}
+	return fmt.Sprintf("\n\n🎯 The previously focused file (%s) is no longer available. Reverting to all files.", path)
 }
 
 func (s *Server) handleFocus(w http.ResponseWriter, r *http.Request) {
@@ -522,38 +355,38 @@ func (s *Server) handleFocus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mu.Lock()
 	if req.Path == "" {
-		s.focusedPath = ""
-		msg := Message{
-			Role:      "assistant",
-			Content:   "🎯 Focus cleared. All files are now active.",
-			Timestamp: time.Now(),
-		}
-		s.messages = append(s.messages, msg)
-		s.mu.Unlock()
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(ChatResponse{
-			Success: true,
-			Message: &msg,
-		})
-	} else {
-		s.focusedPath = req.Path
-		msg := Message{
-			Role:      "assistant",
-			Content:   fmt.Sprintf("🎯 Focus set to: %s", req.Path),
-			Timestamp: time.Now(),
-		}
-		s.messages = append(s.messages, msg)
-		s.mu.Unlock()
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(ChatResponse{
-			Success: true,
-			Message: &msg,
-		})
+		s.state.ClearFocus()
+		sendMessage(w, s.state.Reply("🎯 Focus cleared. All files are now active."))
+		return
 	}
+
+	matched, err := s.state.SetFocus(req.Path)
+	if err != nil {
+		sendError(w, err.Error())
+		return
+	}
+	sendMessage(w, s.state.Reply(fmt.Sprintf("🎯 Focus set to: %s", matched)))
+}
+
+func (s *Server) handleThinking(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Enabled == nil {
+		sendError(w, "Invalid request")
+		return
+	}
+
+	s.state.SetThinking(*req.Enabled)
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(ChatResponse{Success: true})
 }
 
 func (s *Server) handleSessionPrompt(w http.ResponseWriter, r *http.Request) {
@@ -587,6 +420,11 @@ func (s *Server) handleSessionPrompt(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCommand(input string) string {
+	// Commands are single lines; a multi-line message is always a question.
+	if strings.Contains(strings.TrimSpace(input), "\n") {
+		return ""
+	}
+
 	lower := strings.ToLower(strings.TrimSpace(input))
 
 	switch {
@@ -602,12 +440,15 @@ func (s *Server) handleCommand(input string) string {
 • files - List all files in scope`
 
 	case lower == "stats":
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		activeFiles := s.getActiveFiles()
 		sessionPromptState := "not set"
+		s.mu.RLock()
 		if strings.TrimSpace(s.sessionPrompt) != "" {
 			sessionPromptState = "set"
+		}
+		s.mu.RUnlock()
+		focus := s.state.Focus()
+		if focus == "" {
+			focus = "none"
 		}
 		return fmt.Sprintf(`📊 Statistics:
 • Directory: %s
@@ -615,18 +456,11 @@ func (s *Server) handleCommand(input string) string {
 • Active files: %d
 • Focused file: %s
 • Session prompt: %s
-• Model: %s`, s.directory, s.scanResult.TotalFiles, len(activeFiles),
-			func() string {
-				if s.focusedPath != "" {
-					return s.focusedPath
-				}
-				return "none"
-			}(), sessionPromptState, s.model)
+• Model: %s`, s.state.Directory(), s.state.ScanResult().TotalFiles, len(s.state.ActiveFiles()),
+			focus, sessionPromptState, s.state.Model())
 
 	case lower == "files":
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		activeFiles := s.getActiveFiles()
+		activeFiles := s.state.ActiveFiles()
 		var builder strings.Builder
 		builder.WriteString(fmt.Sprintf("📁 Files (%d total):\n", len(activeFiles)))
 		for _, file := range activeFiles {
@@ -635,37 +469,24 @@ func (s *Server) handleCommand(input string) string {
 		return builder.String()
 
 	case lower == "clear":
-		s.mu.Lock()
-		// Keep only the welcome message (first message)
-		if len(s.messages) > 0 {
-			s.messages = s.messages[:1]
-		}
-		s.mu.Unlock()
+		s.state.ClearMessages()
 		return "🧹 Conversation history cleared."
 
 	case strings.HasPrefix(lower, "model "):
 		newModel := strings.TrimSpace(strings.TrimPrefix(lower, "model "))
 		if newModel == "" {
-			return fmt.Sprintf("⚠️  Please specify a model name.\nCurrent model: %s", s.model)
+			return fmt.Sprintf("⚠️  Please specify a model name.\nCurrent model: %s", s.state.Model())
 		}
-		s.mu.Lock()
-		oldModel := s.model
-		s.model = newModel
-		s.cfg.LLM.Model = newModel
-		s.llmClient = llm.NewOllamaClient(s.cfg.LLM.Endpoint, newModel, s.cfg.LLM.Timeout, s.cfg.LLM.CACert, s.cfg.LLM.InsecureSkipVerify)
-		s.mu.Unlock()
+		oldModel := s.state.SetModel(newModel)
 		return fmt.Sprintf("✅ Model switched: %s → %s\n\nYou can now continue asking questions.", oldModel, newModel)
 
 	case lower == "rescan":
-		scanResult, err := s.performRescan()
+		scanResult, dropped, err := s.rescan()
 		if err != nil {
 			return fmt.Sprintf("❌ Rescan failed: %v", err)
 		}
-		s.mu.Lock()
-		s.scanResult = scanResult
-		s.mu.Unlock()
-		return fmt.Sprintf("✅ Rescan complete!\n\nFiles found: %d\nFiltered: %d\nTotal size: %s",
-			scanResult.TotalFiles, scanResult.FilteredFiles, formatBytes(scanResult.TotalSize))
+		return fmt.Sprintf("✅ Rescan complete!\n\nFiles found: %d\nFiltered: %d\nTotal size: %s%s",
+			scanResult.TotalFiles, scanResult.FilteredFiles, formatBytes(scanResult.TotalSize), droppedFocusNote(dropped))
 
 	case strings.HasPrefix(lower, "focus "):
 		parts := strings.SplitN(input, " ", 2)
@@ -674,15 +495,14 @@ func (s *Server) handleCommand(input string) string {
 		}
 		path := strings.TrimSpace(parts[1])
 		if path == "clear" {
-			s.mu.Lock()
-			s.focusedPath = ""
-			s.mu.Unlock()
+			s.state.ClearFocus()
 			return "🎯 Focus cleared. All files are now active."
 		}
-		s.mu.Lock()
-		s.focusedPath = path
-		s.mu.Unlock()
-		return fmt.Sprintf("🎯 Focus set to: %s", path)
+		matched, err := s.state.SetFocus(path)
+		if err != nil {
+			return err.Error()
+		}
+		return fmt.Sprintf("🎯 Focus set to: %s", matched)
 	}
 
 	return "" // Not a command
@@ -699,28 +519,6 @@ func formatBytes(bytes int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %cB", float64(bytes)/float64(div), "KMGTPE"[exp])
-}
-
-func (s *Server) getActiveFiles() []*types.FileInfo {
-	if s.scanResult == nil {
-		return nil
-	}
-
-	if s.focusedPath == "" {
-		files := make([]*types.FileInfo, 0, len(s.scanResult.Files))
-		for i := range s.scanResult.Files {
-			files = append(files, &s.scanResult.Files[i])
-		}
-		return files
-	}
-
-	for i := range s.scanResult.Files {
-		if s.scanResult.Files[i].RelPath == s.focusedPath {
-			return []*types.FileInfo{&s.scanResult.Files[i]}
-		}
-	}
-
-	return nil
 }
 
 func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
@@ -780,6 +578,7 @@ func (s *Server) processQuestion(ctx context.Context, question string, files []*
 	start := time.Now()
 	analyzerEngine := analyzer.NewAnalyzer(s.cfg)
 	effectiveQuestion := s.buildQuestionWithSessionPrompt(question)
+	client := s.state.Client()
 
 	s.progressMu.Lock()
 	progressCh := s.progressCh
@@ -787,9 +586,7 @@ func (s *Server) processQuestion(ctx context.Context, question string, files []*
 
 	sendProgress := func(current, total int, name string) {
 		text := fmt.Sprintf("Reviewed %d/%d: %s", current, total, name)
-		s.progSnapMu.Lock()
-		s.progSnap.StatusText = text
-		s.progSnapMu.Unlock()
+		s.state.SetStatus(text)
 		if progressCh != nil {
 			select {
 			case progressCh <- text:
@@ -799,9 +596,7 @@ func (s *Server) processQuestion(ctx context.Context, question string, files []*
 	}
 
 	sendThinking := func(name string) {
-		s.progSnapMu.Lock()
-		s.progSnap.Active[name] = time.Now().UnixMilli()
-		s.progSnapMu.Unlock()
+		s.state.FileStarted(name)
 		if progressCh != nil {
 			select {
 			case progressCh <- "ANALYZING:" + name:
@@ -819,21 +614,17 @@ func (s *Server) processQuestion(ctx context.Context, question string, files []*
 		}
 	}
 
-	sendDone := func(name string, elapsed time.Duration) {
-		elapsedStr := fmt.Sprintf("%.2fs", elapsed.Seconds())
-		s.progSnapMu.Lock()
-		delete(s.progSnap.Active, name)
-		s.progSnap.Done[name] = elapsedStr
-		s.progSnapMu.Unlock()
+	// sendDone publishes the file's result before announcing it, so a client
+	// reacting to DONE finds it in the status.
+	sendDone := func(name, body, speed string) {
+		elapsed := s.state.FileFinished(name, body, speed)
 		if progressCh != nil {
 			select {
-			case progressCh <- fmt.Sprintf("DONE:%s:%s", name, elapsedStr):
+			case progressCh <- fmt.Sprintf("DONE:%s:%s", name, elapsed):
 			default:
 			}
 		}
 	}
-
-	fileStartTimes := make(map[string]time.Time)
 
 	// Filter to readable files within token limit
 	var validFiles []*types.FileInfo
@@ -853,6 +644,7 @@ func (s *Server) processQuestion(ctx context.Context, question string, files []*
 		response string
 		thinking string
 		tokens   int
+		speed    string
 		err      error
 	}
 
@@ -864,11 +656,11 @@ func (s *Server) processQuestion(ctx context.Context, question string, files []*
 		// Large files with multiple chunks are analyzed chunk-by-chunk to avoid sending
 		// the entire extracted content (e.g. a long PDF) in a single oversized request.
 		if analyzer.NeedsChunkedAnalysis(file) {
-			resp, err := analyzerEngine.AnalyzeLargeFile(ctx, s.llmClient, file, effectiveQuestion, s.cfg.LLM.Temperature)
+			resp, err := analyzerEngine.AnalyzeLargeFile(ctx, client, file, effectiveQuestion, s.cfg.LLM.Temperature)
 			if err != nil {
 				return fileResult{idx: idx, name: file.RelPath, err: err}
 			}
-			return fileResult{idx: idx, name: file.RelPath, response: resp.Response, thinking: resp.ThinkingContent, tokens: resp.TokensUsed}
+			return fileResult{idx: idx, name: file.RelPath, response: resp.Response, thinking: resp.ThinkingContent, tokens: resp.TokensUsed, speed: session.FormatSpeed(resp)}
 		}
 
 		content := analyzerEngine.PrepareForLLM([]*types.FileInfo{file}, s.cfg.Agent.TokenLimit)
@@ -878,15 +670,15 @@ func (s *Server) processQuestion(ctx context.Context, question string, files []*
 		task := fmt.Sprintf("Analyze the file '%s'. %s", file.RelPath, effectiveQuestion)
 		var resp *types.AnalysisResponse
 		var err error
-		if llm.IsThinkingModel(s.cfg.LLM.Model) {
-			resp, err = s.llmClient.AnalyzeThinkingWithContext(ctx, task, content, s.cfg.LLM.Temperature)
+		if client.Thinking() {
+			resp, err = client.AnalyzeThinkingWithContext(ctx, task, content, s.cfg.LLM.Temperature)
 		} else {
-			resp, err = s.llmClient.AnalyzeWithContext(ctx, task, content, s.cfg.LLM.Temperature)
+			resp, err = client.AnalyzeWithContext(ctx, task, content, s.cfg.LLM.Temperature)
 		}
 		if err != nil {
 			return fileResult{idx: idx, name: file.RelPath, err: err}
 		}
-		return fileResult{idx: idx, name: file.RelPath, response: resp.Response, thinking: resp.ThinkingContent, tokens: resp.TokensUsed}
+		return fileResult{idx: idx, name: file.RelPath, response: resp.Response, thinking: resp.ThinkingContent, tokens: resp.TokensUsed, speed: session.FormatSpeed(resp)}
 	}
 
 	results := make([]fileResult, len(validFiles))
@@ -901,20 +693,19 @@ func (s *Server) processQuestion(ctx context.Context, question string, files []*
 			if err := ctx.Err(); err != nil {
 				break
 			}
-			fileStartTimes[file.RelPath] = time.Now()
 			sendThinking(file.RelPath)
 			results[i] = processFile(i, file)
 			if errors.Is(results[i].err, context.Canceled) {
 				results[i] = fileResult{}
 				break
 			}
+			sendProgress(i+1, len(validFiles), file.RelPath)
+			sendDone(file.RelPath, session.FormatResult(results[i].response, results[i].thinking, results[i].err), results[i].speed)
 			for _, line := range strings.Split(results[i].thinking, "\n") {
 				if strings.TrimSpace(line) != "" {
 					sendThinkLine(line)
 				}
 			}
-			sendProgress(i+1, len(validFiles), file.RelPath)
-			sendDone(file.RelPath, time.Since(fileStartTimes[file.RelPath]))
 		}
 	} else {
 		type job struct {
@@ -925,7 +716,6 @@ func (s *Server) processQuestion(ctx context.Context, question string, files []*
 		resCh := make(chan fileResult, len(validFiles))
 
 		var wg sync.WaitGroup
-		var fileStartMu sync.Mutex
 		for w := 0; w < maxConcurrent; w++ {
 			wg.Add(1)
 			go func() {
@@ -935,20 +725,14 @@ func (s *Server) processQuestion(ctx context.Context, question string, files []*
 						resCh <- fileResult{idx: j.idx, name: j.file.RelPath, err: err}
 						continue
 					}
-					fileStartMu.Lock()
-					fileStartTimes[j.file.RelPath] = time.Now()
-					fileStartMu.Unlock()
 					sendThinking(j.file.RelPath)
 					result := processFile(j.idx, j.file)
+					sendDone(j.file.RelPath, session.FormatResult(result.response, result.thinking, result.err), result.speed)
 					for _, line := range strings.Split(result.thinking, "\n") {
 						if strings.TrimSpace(line) != "" {
 							sendThinkLine(line)
 						}
 					}
-					fileStartMu.Lock()
-					elapsed := time.Since(fileStartTimes[j.file.RelPath])
-					fileStartMu.Unlock()
-					sendDone(j.file.RelPath, elapsed)
 					resCh <- result
 				}
 			}()
@@ -998,7 +782,7 @@ func (s *Server) processQuestion(ctx context.Context, question string, files []*
 
 	resp := &types.AnalysisResponse{
 		Response:   strings.TrimSpace(sb.String()),
-		Model:      s.cfg.LLM.Model,
+		Model:      client.GetModel(),
 		TokensUsed: totalTokens,
 		FileTokens: fileTokens,
 		Duration:   time.Since(start),
@@ -1025,20 +809,17 @@ func (s *Server) buildQuestionWithSessionPrompt(question string) string {
 	return fmt.Sprintf("Session-level instructions (apply to this request):\n%s\n\nUser request:\n%s", sessionPrompt, question)
 }
 
-func (s *Server) buildReviewSummary(resp *types.AnalysisResponse) string {
-	s.progSnapMu.RLock()
-	count := len(s.progSnap.Done)
-	runStartMs := s.progSnap.RunStartMs
-	done := s.progSnap.Done
-	s.progSnapMu.RUnlock()
+func (s *Server) buildReviewSummary() string {
+	progress := s.state.Progress()
+	count := len(progress.Done)
 
 	if count == 0 {
 		return ""
 	}
 
-	wallSec := float64(time.Now().UnixMilli()-runStartMs) / 1000
+	wallSec := float64(time.Now().UnixMilli()-progress.RunStartMs) / 1000
 	var sumSec float64
-	for _, elapsed := range done {
+	for _, elapsed := range progress.Done {
 		var v float64
 		fmt.Sscanf(elapsed, "%fs", &v)
 		sumSec += v
@@ -1065,25 +846,26 @@ func (s *Server) saveSession(question string, resp *types.AnalysisResponse) {
 		return
 	}
 
+	focus := s.state.Focus()
 	record := &sessionlog.Record{
 		Timestamp:  time.Now(),
 		Mode:       "webui",
-		Directory:  s.directory,
+		Directory:  s.state.Directory(),
 		Task:       question,
-		Focus:      s.focusedPath,
-		Model:      s.model,
+		Focus:      focus,
+		Model:      resp.Model,
 		TokensUsed: resp.TokensUsed,
 		Duration:   resp.Duration,
-		Files:      sessionlog.FilesFromTokens(nil, s.focusedPath),
+		Files:      sessionlog.FilesFromTokens(nil, focus),
 		Response:   resp.Response,
 	}
 
-	if s.scanResult != nil {
+	if scan := s.state.ScanResult(); scan != nil {
 		record.ScanSummary = &sessionlog.ScanSummary{
-			TotalFiles:    s.scanResult.TotalFiles,
-			FilteredFiles: s.scanResult.FilteredFiles,
-			TotalSize:     s.scanResult.TotalSize,
-			Duration:      s.scanResult.Duration,
+			TotalFiles:    scan.TotalFiles,
+			FilteredFiles: scan.FilteredFiles,
+			TotalSize:     scan.TotalSize,
+			Duration:      scan.Duration,
 		}
 	}
 
@@ -1092,10 +874,10 @@ func (s *Server) saveSession(question string, resp *types.AnalysisResponse) {
 	}
 }
 
-func (s *Server) performRescan() (*types.ScanResult, error) {
+func (s *Server) performRescan(directory string) (*types.ScanResult, error) {
 	startTime := time.Now()
 
-	f, err := filter.NewFilter(s.cfg, s.directory)
+	f, err := filter.NewFilter(s.cfg, directory)
 	if err != nil {
 		return nil, err
 	}
@@ -1103,14 +885,14 @@ func (s *Server) performRescan() (*types.ScanResult, error) {
 	analyzerEngine := analyzer.NewAnalyzer(s.cfg)
 
 	result := &types.ScanResult{
-		RootPath: s.directory,
+		RootPath: directory,
 		Files:    make([]types.FileInfo, 0),
 		Errors:   make([]types.ScanError, 0),
 		Summary:  make(map[string]int),
 	}
 
 	// Simple file walker
-	err = filepath.Walk(s.directory, func(path string, info os.FileInfo, err error) error {
+	err = filepath.Walk(directory, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil // Skip errors
 		}
@@ -1125,7 +907,7 @@ func (s *Server) performRescan() (*types.ScanResult, error) {
 		}
 
 		// Analyze file
-		fileInfo, err := analyzerEngine.AnalyzeFile(path, s.directory)
+		fileInfo, err := analyzerEngine.AnalyzeFile(path, directory)
 		if err != nil {
 			return nil // Skip errors
 		}

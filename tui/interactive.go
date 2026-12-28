@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"local-agent/filter"
 	"local-agent/llm"
 	"local-agent/security"
+	"local-agent/session"
 	"local-agent/sessionlog"
 	"local-agent/types"
 
@@ -24,22 +26,16 @@ import (
 
 // InteractiveModel represents the interactive conversation mode
 type InteractiveModel struct {
-	// Conversation state
-	messages           []Message
+	// Conversation state, shared with the web UI
+	state    *session.State
+	changes  <-chan struct{}
+	revision uint64
+
 	input              textinput.Model
 	processing         bool
 	processingProgress []string // Progress messages during processing
 
-	// Context
-	directory   string
-	model       string
-	endpoint    string
-	scanResult  *types.ScanResult
-	focusedPath string
-	cfg         *config.Config
-	llmClient   *llm.OllamaClient
-	uiPort      int
-	uiHTTPS     bool
+	cfg *config.Config
 
 	// UI state
 	width     int
@@ -52,17 +48,7 @@ type InteractiveModel struct {
 	progressCh chan string
 }
 
-// Message represents a conversation message
-type Message struct {
-	Role      string // "user" or "assistant"
-	Content   string
-	Timestamp time.Time
-}
-
-type processCompleteMsg struct {
-	response string
-	err      error
-}
+type processCompleteMsg struct{}
 
 type processProgressMsg struct {
 	message string
@@ -73,44 +59,38 @@ type rescanCompleteMsg struct {
 	err        error
 }
 
+type stateChangedMsg struct{}
+
 // NewInteractiveModel creates a new interactive mode model
-func NewInteractiveModel(directory, model, endpoint string, scanResult *types.ScanResult, cfg *config.Config, llmClient *llm.OllamaClient, focusedPath string, uiPort int, uiHTTPS bool) InteractiveModel {
+func NewInteractiveModel(state *session.State, cfg *config.Config) InteractiveModel {
 	ti := textinput.New()
 	ti.Placeholder = "Ask a question about your codebase..."
 	ti.Focus()
 	ti.CharLimit = 500
 	ti.Width = 80
 
-	scheme := "http"
-	if uiHTTPS {
-		scheme = "https"
-	}
-
-	// Add welcome message
-	welcome := Message{
-		Role: "assistant",
-		Content: fmt.Sprintf("🤖 Interactive mode started!\n\nScanned: %s\nFiles found: %d\nModel: %s\n\n🔧 Configuration:\n   Token Limit: %d\n   Concurrent Files: %d\n   Temperature: %.2f\n\n🌐 Web UI: %s://localhost:%d\n\nType your questions or commands. Type 'help' for available commands, 'quit' or 'exit' to leave.",
-			directory, scanResult.TotalFiles, model, cfg.Agent.TokenLimit, cfg.Agent.ConcurrentFiles, cfg.LLM.Temperature, scheme, uiPort),
-		Timestamp: time.Now(),
-	}
-
 	return InteractiveModel{
-		messages:    []Message{welcome},
-		input:       ti,
-		directory:   directory,
-		model:       model,
-		endpoint:    endpoint,
-		scanResult:  scanResult,
-		focusedPath: focusedPath,
-		cfg:         cfg,
-		llmClient:   llmClient,
-		uiPort:      uiPort,
-		uiHTTPS:     uiHTTPS,
+		state:   state,
+		changes: state.Subscribe(),
+		input:   ti,
+		cfg:     cfg,
 	}
 }
 
 func (m InteractiveModel) Init() tea.Cmd {
-	return textinput.Blink
+	return tea.Batch(textinput.Blink, waitForChange(m.changes))
+}
+
+func waitForChange(ch <-chan struct{}) tea.Cmd {
+	return func() tea.Msg {
+		<-ch
+		return stateChangedMsg{}
+	}
+}
+
+// busy reports whether either UI is waiting for an answer.
+func (m InteractiveModel) busy() bool {
+	return m.processing || m.state.Running()
 }
 
 func (m InteractiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -121,15 +101,10 @@ func (m InteractiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.Type {
 		case tea.KeyCtrlC:
 			m.quitting = true
-			m.messages = append(m.messages, Message{
-				Role:      "assistant",
-				Content:   "👋 Bye!",
-				Timestamp: time.Now(),
-			})
 			return m, tea.Quit
 
 		case tea.KeyEnter:
-			if m.processing {
+			if m.busy() {
 				return m, nil
 			}
 
@@ -152,22 +127,19 @@ func (m InteractiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 
-			// Add user message
-			m.messages = append(m.messages, Message{
-				Role:      "user",
-				Content:   userInput,
-				Timestamp: time.Now(),
-			})
-
-			activeFiles := m.getActiveFiles()
+			activeFiles := m.state.ActiveFiles()
 			if len(activeFiles) == 0 {
-				m.messages = append(m.messages, Message{
-					Role:      "assistant",
-					Content:   "⚠️  No files available for analysis. Use 'rescan' or 'focus clear' to reset your selection.",
-					Timestamp: time.Now(),
-				})
+				m.state.Append(session.Message{Role: "user", Content: userInput})
+				m.state.Reply("⚠️  No files available for analysis. Use 'rescan' or 'focus clear' to reset your selection.")
 				return m, nil
 			}
+
+			ctx, finish, err := m.state.BeginRun()
+			if err != nil {
+				// The web UI started a run in the meantime; keep the typed question.
+				return m, nil
+			}
+			m.state.Append(session.Message{Role: "user", Content: userInput})
 
 			m.input.Reset()
 			m.processing = true
@@ -177,7 +149,7 @@ func (m InteractiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.processingProgress = m.generateProcessingStatus(activeFiles)
 
 			// Process the question
-			return m, tea.Batch(m.processQuestion(userInput, activeFiles), waitForProgress(m.progressCh))
+			return m, tea.Batch(m.processQuestion(ctx, finish, userInput, activeFiles), waitForProgress(m.progressCh))
 
 		case tea.KeyUp:
 			m.scrollPos++
@@ -198,20 +170,14 @@ func (m InteractiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.processingProgress = nil // Clear progress messages
 		m.progressCh = nil
 		m.scrollPos = 0 // Reset scroll to show latest message
-		if msg.err != nil {
-			m.messages = append(m.messages, Message{
-				Role:      "assistant",
-				Content:   fmt.Sprintf("❌ Error: %v", msg.err),
-				Timestamp: time.Now(),
-			})
-		} else {
-			m.messages = append(m.messages, Message{
-				Role:      "assistant",
-				Content:   msg.response,
-				Timestamp: time.Now(),
-			})
-		}
 		return m, nil
+
+	case stateChangedMsg:
+		if revision := m.state.Revision(); revision != m.revision {
+			m.revision = revision
+			m.scrollPos = 0
+		}
+		return m, waitForChange(m.changes)
 
 	case processProgressMsg:
 		// Add progress message if not empty, keep last 15
@@ -229,30 +195,21 @@ func (m InteractiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case rescanCompleteMsg:
 		m.processing = false
 		if msg.err != nil {
-			m.messages = append(m.messages, Message{
-				Role:      "assistant",
-				Content:   fmt.Sprintf("❌ Rescan failed: %v", msg.err),
-				Timestamp: time.Now(),
-			})
-		} else {
-			m.scanResult = msg.scanResult
+			m.state.Reply(fmt.Sprintf("❌ Rescan failed: %v", msg.err))
+		} else if msg.scanResult.RootPath == m.state.Directory() {
+			dropped := m.state.SetScan(msg.scanResult.RootPath, msg.scanResult)
 			var builder strings.Builder
 			builder.WriteString(fmt.Sprintf("✅ Rescan complete!\n\nFiles found: %d\nFiltered: %d\nTotal size: %s", msg.scanResult.TotalFiles, msg.scanResult.FilteredFiles, formatBytes(msg.scanResult.TotalSize)))
-			if m.focusedPath != "" && !m.focusedFileAvailable() {
-				builder.WriteString(fmt.Sprintf("\n\n🎯 The previously focused file (%s) is no longer available. Reverting to all files.", m.focusedPath))
-				m.focusedPath = ""
+			if dropped != "" {
+				builder.WriteString(fmt.Sprintf("\n\n🎯 The previously focused file (%s) is no longer available. Reverting to all files.", dropped))
 			}
-			m.messages = append(m.messages, Message{
-				Role:      "assistant",
-				Content:   builder.String(),
-				Timestamp: time.Now(),
-			})
+			m.state.Reply(builder.String())
 		}
 		return m, nil
 	}
 
 	// Update text input
-	if !m.processing {
+	if !m.busy() {
 		m.input, cmd = m.input.Update(msg)
 	}
 
@@ -267,12 +224,14 @@ func (m InteractiveModel) View() string {
 	var s strings.Builder
 
 	// ── Header bar ──────────────────────────────────────────────
-	headerParts := []string{infoStyle.Render(m.model)}
-	headerParts = append(headerParts, subtleStyle.Render(fmt.Sprintf("%d files", m.scanResult.TotalFiles)))
-	if m.focusedPath != "" {
-		headerParts = append(headerParts, metadataStyle.Render("focus: "+m.focusedPath))
+	model := m.state.Model()
+	headerParts := []string{infoStyle.Render(model)}
+	headerParts = append(headerParts, subtleStyle.Render(fmt.Sprintf("%d files", m.state.ScanResult().TotalFiles)))
+	if focus := m.state.Focus(); focus != "" {
+		headerParts = append(headerParts, metadataStyle.Render("focus: "+focus))
 	}
-	if llm.IsThinkingModel(m.model) {
+	thinking := m.state.Client().Thinking()
+	if thinking {
 		headerParts = append(headerParts, thinkingStyle.Render("thinking"))
 	}
 	header := headerStyle.Render(strings.Join(headerParts, "  ·  "))
@@ -289,16 +248,21 @@ func (m InteractiveModel) View() string {
 	s.WriteString("\n" + subtleStyle.Render(strings.Repeat("─", m.width)) + "\n")
 
 	// ── Input / Processing area ───────────────────────────────────
-	if m.processing {
+	if m.busy() {
 		indicator := processingStyle.Render("⏳  Processing…")
-		if llm.IsThinkingModel(m.model) {
+		if thinking {
 			indicator = thinkingStyle.Render("🧠  Reasoning…")
 		}
-		s.WriteString(indicator + "\n")
-		if len(m.processingProgress) > 0 {
-			for _, prog := range m.processingProgress {
-				s.WriteString(subtleStyle.Render("   "+prog) + "\n")
+		progressLines := m.processingProgress
+		if !m.processing {
+			indicator += subtleStyle.Render("  (started in web UI)")
+			if status := m.state.Progress().StatusText; status != "" {
+				progressLines = []string{status}
 			}
+		}
+		s.WriteString(indicator + "\n")
+		for _, prog := range progressLines {
+			s.WriteString(subtleStyle.Render("   "+prog) + "\n")
 		}
 	} else {
 		prompt := inputLabelStyle.Render("❯")
@@ -323,7 +287,8 @@ func (m InteractiveModel) renderMessages(maxHeight int) string {
 	}
 	contentWidth := bubbleWidth - 4 // border (1) + padding (1) on each side
 
-	for i, msg := range m.messages {
+	messages := m.state.Messages()
+	for i, msg := range messages {
 		timestamp := metadataStyle.Render(msg.Timestamp.Format("15:04"))
 
 		if msg.Role == "user" {
@@ -344,12 +309,10 @@ func (m InteractiveModel) renderMessages(maxHeight int) string {
 			// Timestamp — left-aligned above bubble
 			lines = append(lines, "  "+timestamp)
 
-			// Strip trailing metadata section (---) from response
 			content := msg.Content
-			metadata := ""
-			if idx := strings.LastIndex(content, "\n\n---\n"); idx != -1 {
-				metadata = strings.TrimSpace(content[idx+5:])
-				content = strings.TrimSpace(content[:idx])
+			metadata := msg.Details
+			if metadata == "" {
+				metadata = msg.ReviewSummary
 			}
 
 			// Build bubble content, colouring reasoning blocks
@@ -393,7 +356,7 @@ func (m InteractiveModel) renderMessages(maxHeight int) string {
 		}
 
 		// Thin dot separator between messages (not after the last)
-		if i < len(m.messages)-1 {
+		if i < len(messages)-1 {
 			lines = append(lines, "")
 			lines = append(lines, "  "+subtleStyle.Render(strings.Repeat("·", min(contentWidth, 60))))
 			lines = append(lines, "")
@@ -425,11 +388,6 @@ func (m *InteractiveModel) handleCommand(input string) bool {
 	switch lower {
 	case "quit", "exit", "q":
 		m.quitting = true
-		m.messages = append(m.messages, Message{
-			Role:      "assistant",
-			Content:   "👋 Bye!",
-			Timestamp: time.Now(),
-		})
 		return true
 
 	case "help", "h":
@@ -450,14 +408,11 @@ You can also ask questions about your codebase, such as:
 • "Explain the main.go file"
 • "List all API endpoints"`
 
-		m.messages = append(m.messages, Message{
-			Role:      "assistant",
-			Content:   helpMsg,
-			Timestamp: time.Now(),
-		})
+		m.state.Reply(helpMsg)
 		return true
 
 	case "stats":
+		scan := m.state.ScanResult()
 		stats := fmt.Sprintf(`📊 Scan Statistics:
 • Total files: %d
 • Filtered files: %d
@@ -465,61 +420,43 @@ You can also ask questions about your codebase, such as:
 • Scan duration: %v
 
 File breakdown:`,
-			m.scanResult.TotalFiles,
-			m.scanResult.FilteredFiles,
-			formatBytes(m.scanResult.TotalSize),
-			m.scanResult.Duration)
+			scan.TotalFiles,
+			scan.FilteredFiles,
+			formatBytes(scan.TotalSize),
+			scan.Duration)
 
-		for key, count := range m.scanResult.Summary {
+		for key, count := range scan.Summary {
 			stats += fmt.Sprintf("\n  • %s: %d", key, count)
 		}
 
-		m.messages = append(m.messages, Message{
-			Role:      "assistant",
-			Content:   stats,
-			Timestamp: time.Now(),
-		})
+		m.state.Reply(stats)
 		return true
 
 	case "files":
+		files := m.state.ScanResult().Files
 		var fileList strings.Builder
-		fileList.WriteString(fmt.Sprintf("📁 Scanned Files (%d):\n\n", len(m.scanResult.Files)))
+		fileList.WriteString(fmt.Sprintf("📁 Scanned Files (%d):\n\n", len(files)))
 
-		for i, file := range m.scanResult.Files {
+		for i, file := range files {
 			if i >= 50 { // Limit to first 50 files
-				fileList.WriteString(fmt.Sprintf("\n... and %d more files", len(m.scanResult.Files)-50))
+				fileList.WriteString(fmt.Sprintf("\n... and %d more files", len(files)-50))
 				break
 			}
 			fileList.WriteString(fmt.Sprintf("• %s (%s)\n", file.RelPath, formatBytes(file.Size)))
 		}
 
-		m.messages = append(m.messages, Message{
-			Role:      "assistant",
-			Content:   fileList.String(),
-			Timestamp: time.Now(),
-		})
+		m.state.Reply(fileList.String())
 		return true
 
 	case "clear":
-		// Keep only the welcome message
-		if len(m.messages) > 0 {
-			m.messages = m.messages[:1]
-		}
+		m.state.ClearMessages()
 		m.scrollPos = 0
-		m.messages = append(m.messages, Message{
-			Role:      "assistant",
-			Content:   "🧹 Conversation history cleared.",
-			Timestamp: time.Now(),
-		})
+		m.state.Reply("🧹 Conversation history cleared.")
 		return true
 
 	case "rescan":
 		m.processing = true
-		m.messages = append(m.messages, Message{
-			Role:      "assistant",
-			Content:   "🔄 Rescanning directory...",
-			Timestamp: time.Now(),
-		})
+		m.state.Reply("🔄 Rescanning directory...")
 		return true
 
 	default:
@@ -531,21 +468,10 @@ File breakdown:`,
 		if strings.HasPrefix(lower, "model ") {
 			newModel := strings.TrimSpace(strings.TrimPrefix(lower, "model "))
 			if newModel == "" {
-				m.messages = append(m.messages, Message{
-					Role:      "assistant",
-					Content:   fmt.Sprintf("⚠️  Please specify a model name.\nCurrent model: %s", m.model),
-					Timestamp: time.Now(),
-				})
+				m.state.Reply(fmt.Sprintf("⚠️  Please specify a model name.\nCurrent model: %s", m.state.Model()))
 			} else {
-				oldModel := m.model
-				m.model = newModel
-				m.cfg.LLM.Model = newModel
-				m.llmClient = llm.NewOllamaClient(m.cfg.LLM.Endpoint, newModel, m.cfg.LLM.Timeout, m.cfg.LLM.CACert, m.cfg.LLM.InsecureSkipVerify)
-				m.messages = append(m.messages, Message{
-					Role:      "assistant",
-					Content:   fmt.Sprintf("✅ Model switched: %s → %s\n\nYou can now continue asking questions.", oldModel, newModel),
-					Timestamp: time.Now(),
-				})
+				oldModel := m.state.SetModel(newModel)
+				m.state.Reply(fmt.Sprintf("✅ Model switched: %s → %s\n\nYou can now continue asking questions.", oldModel, newModel))
 			}
 			return true
 		}
@@ -564,28 +490,36 @@ func waitForProgress(ch chan string) tea.Cmd {
 	}
 }
 
-func (m InteractiveModel) processQuestion(question string, files []*types.FileInfo) tea.Cmd {
-	currentFocusedPath := m.focusedPath
+// processQuestion runs the analysis and records the answer in the shared history.
+func (m InteractiveModel) processQuestion(ctx context.Context, finish func(), question string, files []*types.FileInfo) tea.Cmd {
+	client := m.state.Client()
+	directory := m.state.Directory()
+	currentFocusedPath := m.state.Focus()
+	scanResult := m.state.ScanResult()
 	progressCh := m.progressCh
 
 	return func() tea.Msg {
+		defer finish()
+
 		// Prepare file context for LLM
 		analyzerEngine := analyzer.NewAnalyzer(m.cfg)
 
 		// Process files concurrently
-		result, processingInfo, err := m.analyzeBatchesForInteractive(files, question, analyzerEngine, progressCh)
+		result, processingInfo, err := m.analyzeBatchesForInteractive(ctx, client, files, question, analyzerEngine, progressCh)
 		if progressCh != nil {
 			close(progressCh)
 		}
 		if err != nil {
-			return processCompleteMsg{
-				response: "",
-				err:      err,
-			}
+			m.state.Reply(fmt.Sprintf("❌ Error: %v", err))
+			return processCompleteMsg{}
 		}
 
 		// Format response with processing info
 		var response strings.Builder
+
+		if ctx.Err() != nil {
+			response.WriteString("⏹️ Analysis stopped early — showing results for the files completed so far.\n")
+		}
 
 		// Add processing details at the top
 		if processingInfo != "" {
@@ -595,28 +529,39 @@ func (m InteractiveModel) processQuestion(question string, files []*types.FileIn
 
 		response.WriteString(result.Response)
 
-		// Add metadata with proper spacing
-		response.WriteString("\n\n")
-		response.WriteString("---\n")
+		// Token and timing details, shown below the answer
+		var details strings.Builder
 
 		// Show per-file token usage if available
+		speeds := m.state.FileSpeeds()
 		if len(result.FileTokens) > 0 {
-			response.WriteString("📊 Token usage per file:\n")
+			details.WriteString("📊 Token usage per file:\n")
 			for file, tokens := range result.FileTokens {
-				response.WriteString(fmt.Sprintf("   %s: %d tokens\n", file, tokens))
+				details.WriteString(fmt.Sprintf("   %s: %d tokens", file, tokens))
+				if speed := speeds[file]; speed != "" {
+					details.WriteString("  •  " + speed)
+				}
+				details.WriteString("\n")
 			}
-			response.WriteString(fmt.Sprintf("\n⏱️  Total duration: %.2fs", result.Duration.Seconds()))
+			details.WriteString(fmt.Sprintf("\n⏱️  Total duration: %.2fs", result.Duration.Seconds()))
 		} else {
-			response.WriteString(fmt.Sprintf("📊 Tokens: %d  •  ⏱️  Duration: %.2fs", result.TokensUsed, result.Duration.Seconds()))
+			details.WriteString(fmt.Sprintf("📊 Tokens: %d  •  ⏱️  Duration: %.2fs", result.TokensUsed, result.Duration.Seconds()))
 		}
+
+		m.state.Append(session.Message{
+			Role:       "assistant",
+			Content:    response.String(),
+			Details:    details.String(),
+			FileSpeeds: speeds,
+		})
 
 		record := &sessionlog.Record{
 			Timestamp:  time.Now(),
 			Mode:       "interactive",
-			Directory:  m.directory,
+			Directory:  directory,
 			Task:       question,
 			Focus:      currentFocusedPath,
-			Model:      m.model,
+			Model:      client.GetModel(),
 			TokensUsed: result.TokensUsed,
 			FileTokens: result.FileTokens,
 			Duration:   result.Duration,
@@ -625,12 +570,12 @@ func (m InteractiveModel) processQuestion(question string, files []*types.FileIn
 			Files:      sessionlog.FilesFromTokens(result.FileTokens, currentFocusedPath),
 		}
 
-		if m.scanResult != nil {
+		if scanResult != nil {
 			record.ScanSummary = &sessionlog.ScanSummary{
-				TotalFiles:    m.scanResult.TotalFiles,
-				FilteredFiles: m.scanResult.FilteredFiles,
-				TotalSize:     m.scanResult.TotalSize,
-				Duration:      m.scanResult.Duration,
+				TotalFiles:    scanResult.TotalFiles,
+				FilteredFiles: scanResult.FilteredFiles,
+				TotalSize:     scanResult.TotalSize,
+				Duration:      scanResult.Duration,
 			}
 		}
 
@@ -638,17 +583,14 @@ func (m InteractiveModel) processQuestion(question string, files []*types.FileIn
 			fmt.Fprintf(os.Stderr, "Warning: failed to save session JSON: %v\n", err)
 		}
 
-		return processCompleteMsg{
-			response: response.String(),
-			err:      nil,
-		}
+		return processCompleteMsg{}
 	}
 }
 
 // Simple helper to generate progress info that will be shown in processing area
 func (m InteractiveModel) generateProcessingStatus(filesPtrs []*types.FileInfo) []string {
 	var messages []string
-	if llm.IsThinkingModel(m.model) {
+	if m.state.Client().Thinking() {
 		messages = append(messages, "🧠 Thinking mode enabled")
 	}
 	messages = append(messages, "📦 Processing files individually (one request per file)")
@@ -686,137 +628,40 @@ func (m InteractiveModel) generateProcessingStatus(filesPtrs []*types.FileInfo) 
 	return messages
 }
 
-func (m *InteractiveModel) getActiveFiles() []*types.FileInfo {
-	if m.scanResult == nil {
-		return nil
-	}
-
-	if m.focusedPath == "" {
-		files := make([]*types.FileInfo, 0, len(m.scanResult.Files))
-		for i := range m.scanResult.Files {
-			files = append(files, &m.scanResult.Files[i])
-		}
-		return files
-	}
-
-	focusPath := normalizePath(m.focusedPath)
-	for i := range m.scanResult.Files {
-		if normalizePath(m.scanResult.Files[i].RelPath) == focusPath {
-			return []*types.FileInfo{&m.scanResult.Files[i]}
-		}
-	}
-
-	return nil
-}
-
-func (m *InteractiveModel) resolveFocusTarget(query string) (string, string) {
-	if m.scanResult == nil {
-		return "", "⚠️  No scan data available. Run 'rescan' first."
-	}
-
-	normalizedQuery := normalizePath(query)
-	for _, file := range m.scanResult.Files {
-		if normalizePath(file.RelPath) == normalizedQuery {
-			return file.RelPath, ""
-		}
-	}
-
-	base := strings.ToLower(filepath.Base(normalizedQuery))
-	var matches []string
-	for _, file := range m.scanResult.Files {
-		if strings.ToLower(filepath.Base(file.RelPath)) == base {
-			matches = append(matches, file.RelPath)
-		}
-	}
-
-	switch len(matches) {
-	case 0:
-		return "", fmt.Sprintf("⚠️  Could not find a file matching %q. Use 'files' to list available files.", query)
-	case 1:
-		return matches[0], ""
-	default:
-		return "", fmt.Sprintf("⚠️  Multiple files match %q:\n   %s\nPlease provide a more specific path.", query, strings.Join(matches, "\n   "))
-	}
-}
-
 func (m *InteractiveModel) handleFocusCommand(input string) bool {
 	arg := ""
 	if len(input) >= 5 {
 		arg = strings.TrimSpace(input[5:])
 	}
 
+	focused := m.state.Focus()
+
 	if arg == "" {
-		var msg string
-		if m.focusedPath == "" {
-			msg = "🎯 No focused file. All files will be analyzed."
+		if focused == "" {
+			m.state.Reply("🎯 No focused file. All files will be analyzed.")
 		} else {
-			msg = fmt.Sprintf("🎯 Currently focusing on %s. Use 'focus clear' to analyze all files.", m.focusedPath)
+			m.state.Reply(fmt.Sprintf("🎯 Currently focusing on %s. Use 'focus clear' to analyze all files.", focused))
 		}
-		m.messages = append(m.messages, Message{
-			Role:      "assistant",
-			Content:   msg,
-			Timestamp: time.Now(),
-		})
 		return true
 	}
 
 	if strings.EqualFold(arg, "clear") || strings.EqualFold(arg, "all") || strings.EqualFold(arg, "reset") {
-		if m.focusedPath == "" {
-			m.messages = append(m.messages, Message{
-				Role:      "assistant",
-				Content:   "🎯 Focus already cleared. Analyzing all files.",
-				Timestamp: time.Now(),
-			})
+		if cleared := m.state.ClearFocus(); cleared == "" {
+			m.state.Reply("🎯 Focus already cleared. Analyzing all files.")
 		} else {
-			cleared := m.focusedPath
-			m.focusedPath = ""
-			m.messages = append(m.messages, Message{
-				Role:      "assistant",
-				Content:   fmt.Sprintf("🎯 Focus on %s cleared. Future questions will analyze all files.", cleared),
-				Timestamp: time.Now(),
-			})
+			m.state.Reply(fmt.Sprintf("🎯 Focus on %s cleared. Future questions will analyze all files.", cleared))
 		}
 		return true
 	}
 
-	matchedPath, errMsg := m.resolveFocusTarget(arg)
-	if errMsg != "" {
-		m.messages = append(m.messages, Message{
-			Role:      "assistant",
-			Content:   errMsg,
-			Timestamp: time.Now(),
-		})
+	matched, err := m.state.SetFocus(arg)
+	if err != nil {
+		m.state.Reply(err.Error())
 		return true
 	}
 
-	m.focusedPath = matchedPath
-	m.messages = append(m.messages, Message{
-		Role:      "assistant",
-		Content:   fmt.Sprintf("🎯 Focus set to %s. Only this file will be analyzed until you run 'focus clear'.", matchedPath),
-		Timestamp: time.Now(),
-	})
+	m.state.Reply(fmt.Sprintf("🎯 Focus set to %s. Only this file will be analyzed until you run 'focus clear'.", matched))
 	return true
-}
-
-func (m *InteractiveModel) focusedFileAvailable() bool {
-	if m.focusedPath == "" || m.scanResult == nil {
-		return false
-	}
-	focusPath := normalizePath(m.focusedPath)
-	for _, file := range m.scanResult.Files {
-		if normalizePath(file.RelPath) == focusPath {
-			return true
-		}
-	}
-	return false
-}
-
-func normalizePath(p string) string {
-	if p == "" {
-		return ""
-	}
-	clean := filepath.Clean(strings.ReplaceAll(p, "\\", string(filepath.Separator)))
-	return filepath.ToSlash(clean)
 }
 
 // batchJobInteractive represents a batch processing job for interactive mode
@@ -832,7 +677,7 @@ type batchResultInteractive struct {
 	err      error
 }
 
-func (m InteractiveModel) analyzeBatchesForInteractive(files []*types.FileInfo, question string, analyzerEngine *analyzer.Analyzer, progressCh chan string) (*types.AnalysisResponse, string, error) {
+func (m InteractiveModel) analyzeBatchesForInteractive(ctx context.Context, client *llm.OllamaClient, files []*types.FileInfo, question string, analyzerEngine *analyzer.Analyzer, progressCh chan string) (*types.AnalysisResponse, string, error) {
 	var processingInfo strings.Builder
 	processingInfo.WriteString("📦 Processing files individually (one request per file)\n")
 
@@ -843,7 +688,7 @@ func (m InteractiveModel) analyzeBatchesForInteractive(files []*types.FileInfo, 
 	if totalFiles == 0 {
 		return &types.AnalysisResponse{
 			Response: "No files to analyze",
-			Model:    m.cfg.LLM.Model,
+			Model:    client.GetModel(),
 		}, processingInfo.String(), nil
 	}
 
@@ -857,14 +702,14 @@ func (m InteractiveModel) analyzeBatchesForInteractive(files []*types.FileInfo, 
 
 	// If only 1 worker or 1 file, process sequentially
 	if maxConcurrent == 1 || totalFiles == 1 {
-		result, err := m.processSequentiallyForInteractive(batches, question, analyzerEngine, progressCh)
+		result, err := m.processSequentiallyForInteractive(ctx, client, batches, question, analyzerEngine, progressCh)
 		return result, processingInfo.String(), err
 	}
 
 	processingInfo.WriteString(fmt.Sprintf("   Using %d concurrent workers\n", maxConcurrent))
 
 	// Process batches concurrently
-	result, err := m.processConcurrentlyForInteractive(batches, question, analyzerEngine, maxConcurrent, progressCh)
+	result, err := m.processConcurrentlyForInteractive(ctx, client, batches, question, analyzerEngine, maxConcurrent, progressCh)
 	return result, processingInfo.String(), err
 }
 
@@ -891,7 +736,7 @@ func (m InteractiveModel) prepareBatchesForInteractive(files []*types.FileInfo, 
 	return batches
 }
 
-func (m InteractiveModel) processSequentiallyForInteractive(batches [][]*types.FileInfo, question string, analyzerEngine *analyzer.Analyzer, progressCh chan string) (*types.AnalysisResponse, error) {
+func (m InteractiveModel) processSequentiallyForInteractive(ctx context.Context, client *llm.OllamaClient, batches [][]*types.FileInfo, question string, analyzerEngine *analyzer.Analyzer, progressCh chan string) (*types.AnalysisResponse, error) {
 	var allResponses []string
 	fileTokens := make(map[string]int)
 	var totalDuration time.Duration
@@ -899,23 +744,27 @@ func (m InteractiveModel) processSequentiallyForInteractive(batches [][]*types.F
 	totalFiles := len(batches)
 
 	for i, batch := range batches {
+		if ctx.Err() != nil {
+			break
+		}
 		fileName := batch[0].RelPath
-		if progressCh != nil && llm.IsThinkingModel(m.cfg.LLM.Model) {
+		if progressCh != nil && client.Thinking() {
 			progressCh <- fmt.Sprintf("Analyzing: %s", fileName)
 		}
 
-		response, err := m.processBatchForInteractive(batch, question, analyzerEngine)
+		response, err := m.processBatchForInteractive(ctx, client, batch, question, analyzerEngine)
+		if errors.Is(err, context.Canceled) {
+			break
+		}
+		status := fmt.Sprintf("Reviewed %d/%d: %s", i+1, totalFiles, fileName)
+		m.state.SetStatus(status)
 		if progressCh != nil {
-			progressCh <- fmt.Sprintf("Reviewed %d/%d: %s", i+1, totalFiles, fileName)
+			progressCh <- status
 		}
 		if err != nil {
-			allResponses = append(allResponses, fmt.Sprintf("=== %s ===\n⚠️  FAILED: %v", fileName, err))
+			allResponses = append(allResponses, fmt.Sprintf("=== %s ===\n%s", fileName, session.FormatResult("", "", err)))
 		} else {
-			cleanResponse := strings.TrimSpace(response.Response)
-			if response.ThinkingContent != "" {
-				cleanResponse = "[reasoning]\n" + strings.TrimSpace(response.ThinkingContent) + "\n[/reasoning]\n" + cleanResponse
-			}
-			allResponses = append(allResponses, fmt.Sprintf("=== %s ===\n%s", fileName, cleanResponse))
+			allResponses = append(allResponses, fmt.Sprintf("=== %s ===\n%s", fileName, session.FormatResult(response.Response, response.ThinkingContent, nil)))
 			fileTokens[fileName] = response.TokensUsed
 			totalDuration += response.Duration
 			if model == "" {
@@ -932,7 +781,7 @@ func (m InteractiveModel) processSequentiallyForInteractive(batches [][]*types.F
 	}, nil
 }
 
-func (m InteractiveModel) processConcurrentlyForInteractive(batches [][]*types.FileInfo, question string, analyzerEngine *analyzer.Analyzer, maxConcurrent int, progressCh chan string) (*types.AnalysisResponse, error) {
+func (m InteractiveModel) processConcurrentlyForInteractive(ctx context.Context, client *llm.OllamaClient, batches [][]*types.FileInfo, question string, analyzerEngine *analyzer.Analyzer, maxConcurrent int, progressCh chan string) (*types.AnalysisResponse, error) {
 	totalFiles := len(batches)
 
 	// Create file name mapping for tracking
@@ -952,10 +801,14 @@ func (m InteractiveModel) processConcurrentlyForInteractive(batches [][]*types.F
 		go func(workerID int) {
 			defer wg.Done()
 			for job := range jobs {
-				if progressCh != nil && llm.IsThinkingModel(m.cfg.LLM.Model) {
+				if err := ctx.Err(); err != nil {
+					results <- batchResultInteractive{batchNum: job.batchNum, err: err}
+					continue
+				}
+				if progressCh != nil && client.Thinking() {
 					progressCh <- fmt.Sprintf("Analyzing: %s", job.batch[0].RelPath)
 				}
-				response, err := m.processBatchForInteractive(job.batch, question, analyzerEngine)
+				response, err := m.processBatchForInteractive(ctx, client, job.batch, question, analyzerEngine)
 				results <- batchResultInteractive{
 					batchNum: job.batchNum,
 					response: response,
@@ -989,10 +842,15 @@ func (m InteractiveModel) processConcurrentlyForInteractive(batches [][]*types.F
 	completed := 0
 
 	for result := range results {
+		if errors.Is(result.err, context.Canceled) {
+			continue
+		}
 		completed++
 		fileName := fileNames[result.batchNum]
+		status := fmt.Sprintf("Reviewed %d/%d: %s", completed, totalFiles, fileName)
+		m.state.SetStatus(status)
 		if progressCh != nil {
-			progressCh <- fmt.Sprintf("Reviewed %d/%d: %s", completed, totalFiles, fileName)
+			progressCh <- status
 		}
 		if result.err != nil {
 			failedFiles[result.batchNum] = result.err
@@ -1012,14 +870,10 @@ func (m InteractiveModel) processConcurrentlyForInteractive(batches [][]*types.F
 		fileName := fileNames[i]
 		if response, ok := fileResults[i]; ok {
 			// Successful file
-			cleanResponse := strings.TrimSpace(response.Response)
-			if response.ThinkingContent != "" {
-				cleanResponse = "[reasoning]\n" + strings.TrimSpace(response.ThinkingContent) + "\n[/reasoning]\n" + cleanResponse
-			}
-			allResponses = append(allResponses, fmt.Sprintf("=== %s ===\n%s", fileName, cleanResponse))
+			allResponses = append(allResponses, fmt.Sprintf("=== %s ===\n%s", fileName, session.FormatResult(response.Response, response.ThinkingContent, nil)))
 		} else if err, failed := failedFiles[i]; failed {
 			// Failed file - include error message
-			allResponses = append(allResponses, fmt.Sprintf("=== %s ===\n⚠️  FAILED: %v", fileName, err))
+			allResponses = append(allResponses, fmt.Sprintf("=== %s ===\n%s", fileName, session.FormatResult("", "", err)))
 		}
 	}
 
@@ -1040,11 +894,23 @@ func (m InteractiveModel) processConcurrentlyForInteractive(batches [][]*types.F
 	}, nil
 }
 
-func (m InteractiveModel) processBatchForInteractive(batch []*types.FileInfo, question string, analyzerEngine *analyzer.Analyzer) (*types.AnalysisResponse, error) {
+func (m InteractiveModel) processBatchForInteractive(ctx context.Context, client *llm.OllamaClient, batch []*types.FileInfo, question string, analyzerEngine *analyzer.Analyzer) (response *types.AnalysisResponse, err error) {
+	name := batch[0].RelPath
+	m.state.FileStarted(name)
+	defer func() {
+		var body string
+		if err != nil {
+			body = session.FormatResult("", "", err)
+		} else {
+			body = session.FormatResult(response.Response, response.ThinkingContent, nil)
+		}
+		m.state.FileFinished(name, body, session.FormatSpeed(response))
+	}()
+
 	// Large files with multiple chunks are analyzed chunk-by-chunk to avoid sending
 	// the entire extracted content (e.g. a long PDF) in a single oversized request.
 	if len(batch) == 1 && analyzer.NeedsChunkedAnalysis(batch[0]) {
-		return analyzerEngine.AnalyzeLargeFile(context.Background(), m.llmClient, batch[0], question, m.cfg.LLM.Temperature)
+		return analyzerEngine.AnalyzeLargeFile(ctx, client, batch[0], question, m.cfg.LLM.Temperature)
 	}
 
 	content := analyzerEngine.PrepareForLLM(batch, m.cfg.Agent.TokenLimit)
@@ -1060,10 +926,10 @@ func (m InteractiveModel) processBatchForInteractive(batch []*types.FileInfo, qu
 		actualQuestion = fmt.Sprintf("Analyze the file '%s'. %s", batch[0].RelPath, question)
 	}
 
-	if llm.IsThinkingModel(m.cfg.LLM.Model) {
-		return m.llmClient.AnalyzeThinking(actualQuestion, content, m.cfg.LLM.Temperature)
+	if client.Thinking() {
+		return client.AnalyzeThinkingWithContext(ctx, actualQuestion, content, m.cfg.LLM.Temperature)
 	}
-	return m.llmClient.Analyze(actualQuestion, content, m.cfg.LLM.Temperature)
+	return client.AnalyzeWithContext(ctx, actualQuestion, content, m.cfg.LLM.Temperature)
 }
 
 func isFileHeaderLine(line string) bool {
@@ -1323,17 +1189,19 @@ func min(a, b int) int {
 }
 
 func (m InteractiveModel) performRescan() tea.Cmd {
+	directory := m.state.Directory()
+
 	return func() tea.Msg {
 		// Import needed here would cause circular dependency, so we duplicate the scan logic
 		analyzer := analyzer.NewAnalyzer(m.cfg)
-		filter, err := filter.NewFilter(m.cfg, m.directory)
+		filter, err := filter.NewFilter(m.cfg, directory)
 		if err != nil {
 			return rescanCompleteMsg{err: err}
 		}
 		validator := security.NewValidator()
 
 		result := &types.ScanResult{
-			RootPath: m.directory,
+			RootPath: directory,
 			Files:    make([]types.FileInfo, 0),
 			Errors:   make([]types.ScanError, 0),
 			Summary:  make(map[string]int),
@@ -1399,9 +1267,9 @@ func (m InteractiveModel) performRescan() tea.Cmd {
 			result.TotalSize += info.Size()
 		}
 
-		walk(m.directory, 0)
+		walk(directory, 0)
 
-		fileInfos, errors := analyzer.AnalyzeFiles(filePaths, m.directory)
+		fileInfos, errors := analyzer.AnalyzeFiles(filePaths, directory)
 		for i, fileInfo := range fileInfos {
 			if errors[i] == nil && fileInfo != nil {
 				result.Files = append(result.Files, *fileInfo)

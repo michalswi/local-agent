@@ -148,6 +148,19 @@ const htmlTemplate = `<!DOCTYPE html>
 
         .theme-toggle:hover { background: var(--border-color); transform: scale(1.06); }
 
+        #thinkingToggle {
+            background: transparent;
+            border: 1px solid var(--border-color);
+            border-radius: 20px;
+            padding: 0.15rem 0.6rem;
+            font: inherit;
+            color: var(--text-secondary);
+            cursor: pointer;
+        }
+
+        #thinkingToggle.on { color: var(--reasoning-color); border-color: var(--reasoning-color); font-weight: 600; }
+        #thinkingToggle:disabled { cursor: not-allowed; opacity: 0.45; }
+
         /* ── Chat area ───────────────────────────────────────── */
         .chat-container {
             flex: 1;
@@ -204,6 +217,12 @@ const htmlTemplate = `<!DOCTYPE html>
         }
 
         .file-analysis-block summary::-webkit-details-marker { display: none; }
+
+        .file-speed {
+            margin-left: auto;
+            font-weight: 400;
+            color: var(--text-secondary);
+        }
 
         .file-analysis-content {
             display: flex;
@@ -290,11 +309,14 @@ const htmlTemplate = `<!DOCTYPE html>
             gap: 0.6rem;
             max-width: 900px;
             margin: 0 auto;
-            align-items: center;
+            align-items: flex-end;
         }
 
         #messageInput {
             flex: 1;
+            resize: none;
+            max-height: 160px;
+            overflow-y: auto;
             background: var(--bg-input);
             border: 1.5px solid var(--border-color);
             border-radius: 22px;
@@ -471,6 +493,13 @@ const htmlTemplate = `<!DOCTYPE html>
         }
 
         .spinner.thinking { border-top-color: var(--reasoning-color); }
+
+        #partialResults {
+            display: flex;
+            flex-direction: column;
+            gap: 0.4rem;
+            color: var(--text-primary);
+        }
 
         @keyframes spin { to { transform: rotate(360deg); } }
         @keyframes msgIn {
@@ -714,8 +743,8 @@ const htmlTemplate = `<!DOCTYPE html>
                     <span class="status-label">focus</span>
                     <span id="focusedPath">-</span>
                 </div>
-                <div class="status-item" id="thinkingIndicator" style="display:none;">
-                    <span style="color:var(--reasoning-color);font-weight:600;">🧠 thinking</span>
+                <div class="status-item">
+                    <button type="button" id="thinkingToggle">🧠 thinking</button>
                 </div>
                 <div class="status-item" id="sessionPromptIndicator" style="display:none;">
                     <span style="color:#30d158;font-weight:600;">● prompt</span>
@@ -749,19 +778,19 @@ const htmlTemplate = `<!DOCTYPE html>
             </div>
         </details>
         <div class="input-wrapper">
-            <input
-                type="text"
+            <textarea
                 id="messageInput"
+                rows="1"
                 placeholder="Ask about…"
                 autocomplete="off"
-            />
+            ></textarea>
             <button id="sendButton">Send</button>
             <button id="stopButton" disabled>Stop</button>
             <button id="dirButton" title="Change working directory">Dir</button>
             <button id="clearButton" title="Clear conversation">Clear</button>
         </div>
         <div class="commands-hint">
-            type <code>help</code> for commands
+            type <code>help</code> for commands · <code>Shift+Enter</code> new line · <code>↑</code> <code>↓</code> earlier questions
         </div>
     </div>
 
@@ -779,6 +808,7 @@ const htmlTemplate = `<!DOCTYPE html>
     <script>
         const chatContainer = document.getElementById('chatContainer');
         const messageInput = document.getElementById('messageInput');
+        const thinkingToggle = document.getElementById('thinkingToggle');
         const sendButton = document.getElementById('sendButton');
         const stopButton = document.getElementById('stopButton');
         const dirButton = document.getElementById('dirButton');
@@ -800,7 +830,10 @@ const htmlTemplate = `<!DOCTYPE html>
         let isProcessing = false;
         let isThinkingModel = false;
         let sessionPromptDirty = false;
-        let _runStartTime = 0;
+        let _revision = null; // history revision last loaded
+        let _questions = [];  // earlier user messages, oldest first
+        let _historyIndex = null; // position while recalling them, else null
+        let _draft = '';
         let _processingViaPoll = false; // true when processing detected via status poll (refresh/other tab)
         let sessionPromptActiveOnServer = false;
         let sessionPromptAttachedFileName = '';
@@ -865,10 +898,6 @@ const htmlTemplate = `<!DOCTYPE html>
                 document.getElementById('model').textContent = data.model;
                 document.getElementById('totalFiles').textContent = data.totalFiles;
                 isThinkingModel = data.isThinking || false;
-                const thinkingIndicator = document.getElementById('thinkingIndicator');
-                if (thinkingIndicator) {
-                    thinkingIndicator.style.display = isThinkingModel ? 'flex' : 'none';
-                }
                 
                 if (data.focusedPath) {
                     document.getElementById('focusedPath').textContent = data.focusedPath;
@@ -899,6 +928,7 @@ const htmlTemplate = `<!DOCTYPE html>
                         stopButton.disabled = false;
                         messageInput.disabled = true;
                         dirButton.disabled = true;
+                        clearButton.disabled = true;
                         if (!document.getElementById('loading')) {
                             showLoading();
                         }
@@ -922,9 +952,6 @@ const htmlTemplate = `<!DOCTYPE html>
                             const colonIdx = st.indexOf(': ');
                             updateLoadingText(st.startsWith('Reviewed ') && colonIdx !== -1 ? st.substring(0, colonIdx) : st);
                         }
-                        if (data.progress.runStartMs && !_runStartTime) {
-                            _runStartTime = data.progress.runStartMs;
-                        }
                     }
                 } else if (_processingViaPoll && wasProcessingViaPoll) {
                     // Analysis finished, detected via poll
@@ -935,30 +962,143 @@ const htmlTemplate = `<!DOCTYPE html>
                     stopButton.textContent = 'Stop';
                     messageInput.disabled = false;
                     dirButton.disabled = false;
+                    clearButton.disabled = false;
                     _activeFiles.clear();
                     _doneFiles.clear();
-                    _runStartTime = 0;
                     _renderActiveList();
                     hideLoading();
                     await loadMessages();
                     forceScrollToBottom();
                 }
+
+                // The terminal UI writes to the same history.
+                if (data.revision !== _revision && (!isProcessing || _processingViaPoll)) {
+                    // An empty list means the request failed; retry on the next poll.
+                    if ((await loadMessages()).length) _revision = data.revision;
+                }
+                if (data.progress) {
+                    showPartialResults(data.progress);
+                }
+                showThinkingSetting(!!data.thinkingEnabled);
             } catch (error) {
                 console.error('Failed to load status:', error);
             }
         }
 
-        // Load initial messages
+        function showThinkingSetting(enabled) {
+            const state = !enabled ? 'off' : isThinkingModel ? 'on' : 'auto';
+            thinkingToggle.dataset.enabled = enabled;
+            thinkingToggle.textContent = '🧠 thinking ' + state;
+            thinkingToggle.title = state === 'auto'
+                ? "This model's own default applies. Click to turn thinking off."
+                : 'Click to turn thinking ' + (enabled ? 'off' : 'on') + '.';
+            thinkingToggle.classList.toggle('on', isThinkingModel);
+            thinkingToggle.disabled = isProcessing;
+        }
+
+        async function toggleThinking() {
+            const enable = thinkingToggle.dataset.enabled !== 'true';
+            thinkingToggle.disabled = true;
+            try {
+                const response = await fetch('/api/thinking', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: enable }),
+                });
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+            } catch (error) {
+                addMessage('assistant', '❌ Failed to change thinking: ' + error.message, new Date().toISOString());
+            }
+            await loadStatus();
+        }
+
+        function resizeInput() {
+            messageInput.style.height = 'auto';
+            const border = messageInput.offsetHeight - messageInput.clientHeight;
+            messageInput.style.height = (messageInput.scrollHeight + border) + 'px';
+        }
+
+        function setInput(text) {
+            messageInput.value = text;
+            resizeInput();
+            messageInput.setSelectionRange(text.length, text.length);
+        }
+
+        // Arrow keys walk through earlier questions once the caret cannot move
+        // further within the text. The unsent draft comes back past the newest one.
+        function recallQuestion(e) {
+            const { value, selectionStart, selectionEnd } = messageInput;
+            if (e.key === 'ArrowUp') {
+                const atEdge = _historyIndex === null
+                    ? selectionStart === 0 && selectionEnd === 0
+                    : !value.slice(0, selectionStart).includes('\n');
+                if (!atEdge || !_questions.length) return;
+                if (_historyIndex === null) {
+                    _draft = value;
+                    _historyIndex = _questions.length;
+                }
+                _historyIndex = Math.max(Math.min(_historyIndex, _questions.length) - 1, 0);
+                setInput(_questions[_historyIndex]);
+            } else {
+                if (_historyIndex === null || value.slice(selectionEnd).includes('\n')) return;
+                if (_historyIndex + 1 < _questions.length) {
+                    setInput(_questions[++_historyIndex]);
+                } else {
+                    _historyIndex = null;
+                    setInput(_draft);
+                }
+            }
+            e.preventDefault();
+        }
+
+        // Bring the chat in line with the server history. Only new messages are
+        // appended, so collapsed sections stay as the user left them.
         async function loadMessages() {
             try {
                 const response = await fetch('/api/messages');
                 const messages = await response.json();
-                chatContainer.innerHTML = '';
-                messages.forEach(msg => addMessage(msg.role, msg.content, msg.timestamp, msg.reviewSummary || null));
+                _questions = messages.filter(msg => msg.role === 'user').map(msg => msg.content)
+                    .filter((question, i, all) => question !== all[i - 1]);
+                const keys = messages.map(msg => msg.role + '|' + msg.timestamp);
+                let shown = Array.from(chatContainer.querySelectorAll(':scope > [data-key]'));
+                const matches = i => !!shown[i] && shown[i].dataset.key === keys[i];
+                if (keys.every((_, i) => matches(i))) return messages; // nothing new
+                if (!shown.every((_, i) => matches(i))) shown = [];    // history was cleared
+
+                // Remove outdated bubbles, including ones added locally before the server had them.
+                const loading = document.getElementById('loading');
+                Array.from(chatContainer.children).forEach(el => {
+                    if (el !== loading && !shown.includes(el)) el.remove();
+                });
+                for (let i = shown.length; i < messages.length; i++) {
+                    const msg = messages[i];
+                    addMessage(msg.role, msg.content, msg.timestamp, msg.reviewSummary || null, msg.fileSpeeds).dataset.key = keys[i];
+                }
+                if (loading) chatContainer.appendChild(loading);
                 forceScrollToBottom();
+                return messages;
             } catch (error) {
                 console.error('Failed to load messages:', error);
+                return [];
             }
+        }
+
+        // Show each file's answer as soon as it is ready; the final message replaces them.
+        function showPartialResults(progress) {
+            const box = document.getElementById('partialResults');
+            if (!box || !progress.results) return;
+            if (box.dataset.run !== String(progress.runStartMs)) {
+                box.innerHTML = '';
+                box.dataset.run = progress.runStartMs;
+            }
+            progress.results.slice(box.childElementCount).forEach(function(result) {
+                const follow = _nearBottom();
+                const bubble = document.createElement('div');
+                bubble.className = 'message assistant';
+                renderContent('=== ' + result.name + ' ===\n' + result.content, bubble, { [result.name]: result.speed });
+                box.appendChild(bubble);
+                if (follow) forceScrollToBottom();
+            });
         }
 
         function updateSessionPromptState(message, isError) {
@@ -1089,7 +1229,7 @@ const htmlTemplate = `<!DOCTYPE html>
             const BT = String.fromCharCode(96);
             const inlineCodeRe = new RegExp(BT + '([^' + BT + ']+)' + BT, 'g');
             function esc(s) {
-                return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+                return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
             }
             // Exposed globally so PDF table-cell processing can reuse it
             window.mdInline = function mdInline(s) {
@@ -1100,7 +1240,10 @@ const htmlTemplate = `<!DOCTYPE html>
                 s = s.replace(/__(.+?)__/g, '<strong>$1</strong>');
                 s = s.replace(/\*(.+?)\*/g, '<em>$1</em>');
                 s = s.replace(/_([^_]+)_/g, '<em>$1</em>');
-                s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
+                // Model output is untrusted: only link schemes that cannot run script.
+                s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, function(_, label, url) {
+                    return /^(https?:|mailto:)/i.test(url) ? '<a href="' + url + '">' + label + '</a>' : label + ' (' + url + ')';
+                });
                 return s;
             };
             window.mdToHtml = function mdToHtml(md) {
@@ -1367,8 +1510,8 @@ const htmlTemplate = `<!DOCTYPE html>
         }
 
         // Render assistant message content with per-file grouping for responses that
-        // use "=== file ===" separators.
-        function renderContent(content, container) {
+        // use "=== file ===" separators. speeds maps file names to generation speed.
+        function renderContent(content, container, speeds) {
             const parsed = splitFileAnalysisSections(content);
 
             if (!parsed.sections.length) {
@@ -1388,6 +1531,13 @@ const htmlTemplate = `<!DOCTYPE html>
 
                 const summary = document.createElement('summary');
                 summary.textContent = '\uD83D\uDCC4 ' + section.name;
+                if (speeds && Object.hasOwn(speeds, section.name) && speeds[section.name]) {
+                    const speed = document.createElement('span');
+                    speed.className = 'file-speed';
+                    speed.title = 'Output tokens per second, as reported by Ollama';
+                    speed.textContent = speeds[section.name];
+                    summary.appendChild(speed);
+                }
 
                 const body = document.createElement('div');
                 body.className = 'file-analysis-content';
@@ -1409,7 +1559,7 @@ const htmlTemplate = `<!DOCTYPE html>
         }
 
         // Add message to chat
-        function addMessage(role, content, timestamp, reviewSummary) {
+        function addMessage(role, content, timestamp, reviewSummary, fileSpeeds) {
             // Wrapper keeps bubble + timestamp together
             const wrapper = document.createElement('div');
             wrapper.style.cssText = 'display:flex;flex-direction:column;' + (role === 'user' ? 'align-items:flex-end;' : 'align-items:flex-start;');
@@ -1422,7 +1572,7 @@ const htmlTemplate = `<!DOCTYPE html>
             contentDiv.className = 'message-content';
 
             if (role === 'assistant') {
-                renderContent(content, contentDiv);
+                renderContent(content, contentDiv, fileSpeeds);
             } else {
                 const div = document.createElement('div');
                 div.className = 'message-text';
@@ -1508,6 +1658,7 @@ const htmlTemplate = `<!DOCTYPE html>
                         '.file-analysis-block{border:1px solid #d1d1d6;border-radius:11px;overflow:hidden;margin:4px 0;break-before:page;page-break-before:always;}' +
                         '.file-analysis-block:first-of-type{break-before:auto;page-break-before:auto;}' +
                         '.file-analysis-block summary{padding:0.5rem 0.7rem;font-size:0.84rem;font-weight:600;background:#e5e5ea;color:#1c1c1e;cursor:pointer;}' +
+                        '.file-speed{float:right;font-weight:400;color:#6c6c70;}' +
                         '.file-analysis-content{padding:0.62rem 0.7rem;display:flex;flex-direction:column;gap:0.5rem;}' +
                         '.md-table-wrap{overflow-x:auto;border:1px solid #d1d1d6;border-radius:10px;}' +
                         '.md-table{width:100%;border-collapse:collapse;font-size:0.875rem;}' +
@@ -1545,6 +1696,7 @@ const htmlTemplate = `<!DOCTYPE html>
             wrapper.appendChild(messageDiv);
             wrapper.appendChild(timeDiv);
             chatContainer.appendChild(wrapper);
+            return wrapper;
         }
 
         // Show loading indicator
@@ -1554,6 +1706,7 @@ const htmlTemplate = `<!DOCTYPE html>
             loadingDiv.id = 'loading';
             const innerContent =
                 '<div style="display:flex;flex-direction:column;gap:0.4rem;flex:1;min-width:0">' +
+                    '<div id="partialResults"></div>' +
                     '<div style="display:flex;align-items:center;gap:0.5rem">' +
                         '<div class="spinner' + (isThinkingModel ? ' thinking' : '') + '"></div>' +
                         '<span id="loadingText">Analyzing...</span>' +
@@ -1568,25 +1721,6 @@ const htmlTemplate = `<!DOCTYPE html>
 
         const _activeFiles = new Map(); // name -> start timestamp (ms)
         const _doneFiles = new Map();   // name -> elapsed string
-
-        function _buildReviewSummary() {
-            const count = _doneFiles.size;
-            if (count === 0) return null;
-            const wallSec = (Date.now() - _runStartTime) / 1000;
-            let sumSec = 0;
-            _doneFiles.forEach(function(elapsed) {
-                sumSec += parseFloat(elapsed) || 0;
-            });
-            function fmtDur(sec) {
-                if (sec < 60) return sec.toFixed(1) + 's';
-                const m = Math.floor(sec / 60);
-                const s = Math.round(sec % 60);
-                return m + 'm ' + s + 's';
-            }
-            return '\u2713 ' + count + ' file' + (count > 1 ? 's' : '') +
-                ' reviewed \u00b7 ' + fmtDur(wallSec) + ' wall \u00b7 ' +
-                fmtDur(sumSec) + ' LLM';
-        }
 
         function _renderActiveList() {
             const ul = document.getElementById('activeFileList');
@@ -1660,14 +1794,16 @@ const htmlTemplate = `<!DOCTYPE html>
             messageInput.disabled = true;
             dirButton.disabled = true;
             clearButton.disabled = true;
+            thinkingToggle.disabled = true;
             _activeFiles.clear();
             _doneFiles.clear();
             _renderActiveList();
-            _runStartTime = Date.now();
 
             // Add user message
             addMessage('user', message, new Date().toISOString());
             messageInput.value = '';
+            _historyIndex = null;
+            resizeInput();
             forceScrollToBottom();
 
             showLoading();
@@ -1694,6 +1830,7 @@ const htmlTemplate = `<!DOCTYPE html>
                         _doneFiles.set(name, elapsed);
                     }
                     _renderActiveList();
+                    loadStatus(); // fetches the finished file's result
                 } else if (e.data.startsWith('Reviewed ')) {
                     // "Reviewed N/M: filename" — update progress text (strip filename, it's already in the list)
                     _renderActiveList();
@@ -1720,21 +1857,20 @@ const htmlTemplate = `<!DOCTYPE html>
                 evtSource.close();
                 hideLoading();
 
-                const reviewSummary = _buildReviewSummary();
+                const history = await loadMessages();
 
-                if (data.success && data.message) {
-                    addMessage(data.message.role, data.message.content, data.message.timestamp, reviewSummary);
-                    scrollToBottom();
-                    
+                if (data.success) {
                     // Reload status in case focus or other settings changed
                     await loadStatus();
                 } else {
                     const errText = data.error || 'Unknown error';
+                    const last = history[history.length - 1];
                     if (errText.toLowerCase().includes('stop')) {
                         addMessage('assistant', '⏹️ Request stopped.', new Date().toISOString());
-                    } else {
+                    } else if (!last || last.content !== '❌ Error: ' + errText) {
                         addMessage('assistant', '❌ Error: ' + errText, new Date().toISOString());
                     }
+                    forceScrollToBottom();
                 }
             } catch (error) {
                 hideLoading();
@@ -1747,6 +1883,7 @@ const htmlTemplate = `<!DOCTYPE html>
                 messageInput.disabled = false;
                 dirButton.disabled = false;
                 clearButton.disabled = false;
+                thinkingToggle.disabled = false;
                 messageInput.focus();
                 _activeFiles.clear();
                 _doneFiles.clear();
@@ -1842,9 +1979,8 @@ const htmlTemplate = `<!DOCTYPE html>
                 const data = await response.json();
                 closeDirModal();
 
-                if (data.success && data.message) {
-                    addMessage(data.message.role, data.message.content, data.message.timestamp);
-                    scrollToBottom();
+                if (data.success) {
+                    await loadMessages();
                     await loadStatus();
                 } else {
                     addMessage('assistant', '\u274c ' + (data.error || 'Failed to change directory'), new Date().toISOString());
@@ -1908,11 +2044,22 @@ const htmlTemplate = `<!DOCTYPE html>
         if (sessionPromptClearButton) {
             sessionPromptClearButton.addEventListener('click', clearSessionPrompt);
         }
-        messageInput.addEventListener('keypress', (e) => {
+        messageInput.addEventListener('keydown', (e) => {
+            if (e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || e.isComposing) {
+                return; // Shift+Enter inserts a new line
+            }
             if (e.key === 'Enter') {
+                e.preventDefault();
                 sendMessage();
+            } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                recallQuestion(e);
             }
         });
+        messageInput.addEventListener('input', () => {
+            _historyIndex = null;
+            resizeInput();
+        });
+        thinkingToggle.addEventListener('click', toggleThinking);
 
         // Initialize
         restoreSessionPromptAttachedFile();
@@ -1922,10 +2069,8 @@ const htmlTemplate = `<!DOCTYPE html>
             messageInput.focus();
         })();
 
-        // Auto-refresh status every 5 seconds
-        setInterval(loadStatus, 5000);
-        // Fast poll while a run is in progress via reconnected view (refresh / other tab)
-        setInterval(function() { if (_processingViaPoll) loadStatus(); }, 2000);
+        // Poll for changes made in the terminal UI or another tab
+        setInterval(loadStatus, 2000);
         // Re-render active file list every second so elapsed seconds tick live
         setInterval(function() { if (_activeFiles.size > 0) _renderActiveList(); }, 1000);
     </script>

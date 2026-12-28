@@ -23,7 +23,8 @@ A user provides a directory and a task (e.g. "find security issues"). The agent 
 - `llm/prompts/system.md`: embedded system prompt controlling analysis tone, brevity rules, and output formatting.
 - `sessionlog/sessionlog.go`: writes a JSON session record per run to `~/.local-agent/`.
 - `tui/`: Bubble Tea terminal UI (`tui.go`, `interactive.go`, `runner.go`, `styles.go`) for interactive mode.
-- `webui/`: companion web UI (`server.go`, `template.go`, `embed.go`, `webstatic/`) served alongside the terminal UI in interactive mode.
+- `webui/`: companion web UI (`server.go`, `security.go`, `template.go`, `embed.go`, `webstatic/`) served alongside the terminal UI in interactive mode.
+- `session/state.go`: thread-safe interactive state shared by both UIs (history, model/client, directory, scan, focus, the single running analysis and its progress).
 - `types/types.go`: shared data types (`FileInfo`, `ScanResult`, `AnalysisRequest/Response`, `Finding`, size/token constants).
 - `img/embed.go`: embedded logo asset.
 
@@ -45,13 +46,14 @@ A user provides a directory and a task (e.g. "find security issues"). The agent 
 | `--https` | unset | PEM file (cert + key) to serve the Web UI over HTTPS |
 | `--dry-run` | `false` | List filtered files without analyzing |
 | `--no-detect-secrets` | `false` | Disable secret/sensitive content detection for this run |
+| `--no-think` | `false` | Disable model thinking/reasoning for this run (on by default; flag only, no YAML or env setting) |
 | `--version`, `--health`, `--list-models`, `--interactive` | — | Print version / check LLM connectivity / list models / start interactive mode, then exit (except `--interactive`) |
 
 Precedence for the Ollama endpoint: built-in default → `OLLAMA_URL` (config default) → YAML `llm.endpoint` → `--host` flag (highest). `llm.ca_cert` / `llm.insecure_skip_verify` follow the same default-from-env, override-via-YAML pattern but have no CLI flag.
 
 All Ollama requests go through a shared `*http.Client` built once in `llm.NewOllamaClient` (see [llm/client.go](llm/client.go)). If the endpoint uses plain HTTP to a non-loopback host, a startup warning is printed since prompts and file contents would cross the network unencrypted and readable/alterable by a network attacker; use `https://` (optionally with `OLLAMA_CA_CERT`) or an encrypted tunnel instead. A second warning is printed when `OLLAMA_INSECURE_SKIP_VERIFY` is enabled.
 
-The application sends non-streaming chat requests (`stream: false`). Thinking mode is used automatically for models identified as Qwen3.5 or Gemma4 (`llm.IsThinkingModel`); the reasoning block is stripped from the visible response and returned separately as `ThinkingContent`.
+The application sends non-streaming chat requests (`stream: false`). Thinking mode is on by default and requested explicitly (`think: true`) for models identified as Qwen3.5 or Gemma4 (`OllamaClient.Thinking`) in standalone and interactive mode; other models get Ollama's default. The reasoning block is stripped from the visible response and returned separately as `ThinkingContent`. `--no-think` sends `think: false` on every request, whatever the model.
 
 ## Scan and Filter Pipeline
 
@@ -63,7 +65,7 @@ Every readable file becomes its own batch — the agent never combines multiple 
 
 ## Interactive Mode
 
-`--interactive` scans once, then starts both a terminal UI (Bubble Tea, `tui/`) and a Web UI server (`webui/server.go`, default `http://localhost:5050`, optionally HTTPS via `--https`) backed by the same `llm.OllamaClient` and in-memory scan result/message history. Supported chat commands (both UIs): `help`, `model <name>` (hot-swaps the LLM client, re-applying the same CA/TLS settings), `rescan` (re-walks the directory live), `stats`, `files`, `focus <path>` / `focus clear`, `clear` (wipes chat history), `quit`. The Web UI additionally exposes a per-session "Session Prompt" (extra instructions appended to every request for the session, not persisted), a "Dir" control to change the working directory at runtime (`/api/changedir`), which triggers an immediate rescan, and a "Clear" button that, after a confirmation prompt, invokes the `clear` command and reloads the message list so the visible chat is wiped immediately (no dedicated endpoint — it reuses `POST /api/chat`). Web UI REST endpoints: `GET /`, `GET /api/status`, `GET /api/messages`, `POST /api/chat`, `POST /api/rescan`, `POST /api/focus`, `POST /api/session-prompt`, `GET /api/progress` (SSE-style live per-file progress), `POST /api/stop` (cancel an in-flight run), `POST /api/changedir` — see [API.md](API.md) for full request/response shapes.
+`--interactive` scans once, then starts both a terminal UI (Bubble Tea, `tui/`) and a Web UI server (`webui/server.go`, default `http://localhost:5050`, optionally HTTPS via `--https`) backed by the same `session.State`, so history, model, focus, directory, scan results and the running analysis stay in sync. Only one analysis runs at a time; the Web UI's Stop button also cancels a terminal-started run, and the Web UI shows each file's answer as soon as it is ready. Supported chat commands (both UIs): `help`, `model <name>` (hot-swaps the LLM client, re-applying the same CA/TLS settings), `rescan` (re-walks the directory live), `stats`, `files`, `focus <path>` / `focus clear`, `clear` (wipes chat history), `quit`. The Web UI additionally exposes a per-session "Session Prompt" (extra instructions appended to every request for the session, not persisted), a "Dir" control to change the working directory at runtime (`/api/changedir`), which triggers an immediate rescan, and a "Clear" button that, after a confirmation prompt, invokes the `clear` command and reloads the message list so the visible chat is wiped immediately (no dedicated endpoint — it reuses `POST /api/chat`). Web UI REST endpoints: `GET /`, `GET /api/status`, `GET /api/messages`, `POST /api/chat`, `POST /api/rescan`, `POST /api/focus`, `POST /api/session-prompt`, `GET /api/progress` (SSE-style live per-file progress), `POST /api/stop` (cancel an in-flight run), `POST /api/changedir`, `POST /api/thinking` (toggle reasoning at runtime) — see [API.md](API.md) for full request/response shapes. The Web UI input is multi-line (`Enter` sends, `Shift+Enter` new line, `↑`/`↓` recall earlier questions); multi-line messages are never parsed as commands. Its header button shows and toggles the thinking setting.
 
 ## Security Boundaries
 
@@ -71,7 +73,8 @@ Every readable file becomes its own batch — the agent never combines multiple 
 - `security.Validator` regex-scans file content for common secret patterns (API keys, AWS/GitHub/Slack tokens, private key blocks, JWTs, DB connection strings, password assignments) and flags matching files/lines as findings when `security.detect_secrets` is enabled (disabled by default; `--no-detect-secrets` forces it off for a run).
 - Default deny patterns already exclude common secret-bearing paths (`.env*`, `*.key`, `*.pem`, `*.crt`, `node_modules/**`, `.git/**`, build output dirs).
 - The app only reads files and calls the configured Ollama endpoint; it does not execute shell commands or write anything outside `~/.local-agent/` (session logs) and files the user explicitly asks it to save.
-- No authentication is implemented on the Web UI; it is intended for local/loopback use and must not be exposed on an untrusted network without a trusted authenticated proxy in front of it.
+- No authentication is implemented on the Web UI. It binds to `127.0.0.1` and rejects non-loopback `Host` headers and cross-origin requests (`webui/security.go`); other local processes and users can still reach it. It must not be exposed on an untrusted network without a trusted authenticated proxy in front of it.
+- Model output is untrusted in the Web UI: escape it before building HTML, and only link `http`, `https` and `mailto` URLs.
 
 ## Product Invariants
 

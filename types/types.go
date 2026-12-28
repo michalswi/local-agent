@@ -115,6 +115,10 @@ type AnalysisResponse struct {
 	Duration        time.Duration  `json:"duration"`
 	Findings        []Finding      `json:"findings,omitempty"`
 	Suggestions     []string       `json:"suggestions,omitempty"`
+
+	// Generated tokens and the time spent generating them, as reported by Ollama.
+	OutputTokens   int           `json:"output_tokens,omitempty"`
+	OutputDuration time.Duration `json:"output_duration,omitempty"`
 }
 
 // Finding represents a specific finding in the analysis

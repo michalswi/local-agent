@@ -90,6 +90,10 @@ AGENT_CONCURRENT_FILES=5 ./local-agent --dir (...) --interactive
 
 **Web UI:** Opens automatically at http://localhost:5050 by default — use `--ui-port <port>` to change it, or `--https <cert.pem>` to serve it over HTTPS instead (the PEM file must contain both the certificate and private key) — see [API.md](API.md) for the full REST API reference.
 
+The Web UI listens on the loopback interface only and rejects requests for other host names or from other websites. To reach it from another machine, use an SSH tunnel (`ssh -L 5050:127.0.0.1:5050 <host>`).
+
+The terminal and Web UI share one session: conversation history, model, focus, directory, scan results and the running analysis. Only one analysis runs at a time, and each file's answer appears in the Web UI as soon as it is ready.
+
 **Commands:** `help`, `model <name>`, `rescan`, `stats`, `files`, `focus <path>`, `clear`, `quit`
 
 **Navigation:** `↑/↓` scroll, `Enter` send
@@ -102,10 +106,27 @@ AGENT_CONCURRENT_FILES=5 ./local-agent --dir (...) --interactive
 - **Wall time** — real-world elapsed time from when you pressed Send until the answer arrived. This drops when files are processed concurrently.
 - **LLM time** — sum of each file's individual LLM duration, added up regardless of whether files ran sequentially or in parallel. It reflects total model compute, not clock time, so it doesn't shrink with concurrency (e.g. 4 files running in parallel, each taking 2 min, still add up to 8 min LLM time even though wall time is only ~2 min).
 
+**Tokens per second:** each file's header shows its generation speed (e.g. `23.4 tok/s`): output tokens divided by generation time, as reported by Ollama. Large files are averaged over their parts. With concurrent files, each value is that request's own speed.
+
+**Web UI input:** `Enter` sends and `Shift+Enter` adds a new line. `↑`/`↓` walk through earlier questions once the cursor is at the start of the text. A multi-line message is always treated as a question, never as a command.
+
+**Thinking button:** In Web UI, click **🧠 thinking** in the header to turn reasoning on or off for both UIs, starting with the next question. It shows `on`, `off`, or `auto` when the model's own default applies.
+
 **Dir button:** In Web UI, click **Dir** (next to Stop) to change the working directory at runtime — overrides the `--dir` flag. The directory is rescanned immediately and the file count updates in the header.
 
 **Clear button:** In Web UI, click **Clear** (next to Dir) to delete all visible chat messages, after a confirmation prompt.
 
+
+## 🧠 Thinking / Reasoning
+
+Thinking is **on by default** for thinking models, in both standard and interactive mode. The app requests it explicitly for Gemma4 and Qwen3.5; for other models Ollama's own default applies. Interactive mode shows the reasoning in a collapsible block, while standard mode prints only the answer.
+
+Use `--no-think` to disable it from the start, including after `model <name>` switches. In interactive mode the Web UI's thinking button can change it at runtime. Answers are usually faster without it.
+
+```bash
+./local-agent -dir ./myproject -task "find security issues" --no-think
+./local-agent -dir ./myproject --interactive --no-think
+```
 
 ## 🔧 Ollama Setup
 

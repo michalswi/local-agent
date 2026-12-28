@@ -16,6 +16,7 @@ import (
 	"local-agent/filter"
 	"local-agent/llm"
 	"local-agent/security"
+	"local-agent/session"
 	"local-agent/sessionlog"
 	"local-agent/tui"
 	"local-agent/types"
@@ -62,6 +63,7 @@ func main() {
 		httpsCert       = flag.String("https", "", "Path to a PEM file (certificate + private key) to serve the Web UI over HTTPS")
 		dryRun          = flag.Bool("dry-run", false, "List files without analyzing")
 		noDetectSecrets = flag.Bool("no-detect-secrets", false, "Disable secret/sensitive content detection")
+		noThink         = flag.Bool("no-think", false, "Disable model thinking/reasoning (enabled by default)")
 
 		showVersion = flag.Bool("version", false, "Show version")
 		checkHealth = flag.Bool("health", false, "Check LLM connectivity")
@@ -106,8 +108,10 @@ func main() {
 		cfg.Security.DetectSecrets = false
 	}
 
+	cfg.LLM.NoThink = *noThink
+
 	// Initialize LLM client
-	llmClient := llm.NewOllamaClient(cfg.LLM.Endpoint, cfg.LLM.Model, cfg.LLM.Timeout, cfg.LLM.CACert, cfg.LLM.InsecureSkipVerify)
+	llmClient := llm.NewOllamaClient(cfg.LLM.Endpoint, cfg.LLM.Model, cfg.LLM.Timeout, cfg.LLM.CACert, cfg.LLM.InsecureSkipVerify, cfg.LLM.NoThink)
 	warnIfInsecureOllamaURL(cfg.LLM.Endpoint)
 	warnIfInsecureOllamaTLS(cfg.LLM.InsecureSkipVerify)
 
@@ -593,6 +597,9 @@ func processBatch(batch []*types.FileInfo, task string, cfg *config.Config, llmC
 		actualTask = fmt.Sprintf("Analyze the file '%s'. %s", batch[0].RelPath, task)
 	}
 
+	if llmClient.Thinking() {
+		return llmClient.AnalyzeThinking(actualTask, content, cfg.LLM.Temperature)
+	}
 	return llmClient.Analyze(actualTask, content, cfg.LLM.Temperature)
 }
 
@@ -861,8 +868,16 @@ func startInteractiveMode(directory string, cfg *config.Config, llmClient *llm.O
 		focusRel = ""
 	}
 
+	scheme := "http"
+	if httpsCert != "" {
+		scheme = "https"
+	}
+	welcome := fmt.Sprintf("🤖 Interactive mode started!\n\nScanned: %s\nFiles found: %d\nModel: %s\n\n🔧 Configuration:\n   Token Limit: %d\n   Concurrent Files: %d\n   Temperature: %.2f\n\n🌐 Web UI: %s://localhost:%d\n\nType your questions or commands. Type 'help' for available commands; in the terminal, 'quit' or 'exit' leaves.",
+		directory, scanResult.TotalFiles, cfg.LLM.Model, cfg.Agent.TokenLimit, cfg.Agent.ConcurrentFiles, cfg.LLM.Temperature, scheme, uiPort)
+	state := session.New(cfg, llmClient, directory, scanResult, focusRel, welcome)
+
 	// Start web server in a goroutine
-	webServer := webui.NewServer(directory, cfg.LLM.Model, cfg.LLM.Endpoint, scanResult, cfg, llmClient, focusRel)
+	webServer := webui.NewServer(state, cfg)
 	go func() {
 		if err := webServer.Start(uiPort, httpsCert); err != nil {
 			fmt.Fprintf(os.Stderr, "Web server error: %v\n", err)
@@ -870,7 +885,7 @@ func startInteractiveMode(directory string, cfg *config.Config, llmClient *llm.O
 	}()
 
 	// Start interactive TUI
-	m := tui.NewInteractiveModel(directory, cfg.LLM.Model, cfg.LLM.Endpoint, scanResult, cfg, llmClient, focusRel, uiPort, httpsCert != "")
+	m := tui.NewInteractiveModel(state, cfg)
 	p := tea.NewProgram(m, tea.WithAltScreen())
 
 	if _, err := p.Run(); err != nil {

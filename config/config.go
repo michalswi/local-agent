@@ -37,6 +37,7 @@ type LLMConfig struct {
 	Timeout            int     `yaml:"timeout" json:"timeout"` // seconds
 	CACert             string  `yaml:"ca_cert,omitempty" json:"ca_cert,omitempty"`
 	InsecureSkipVerify bool    `yaml:"insecure_skip_verify" json:"insecure_skip_verify"`
+	NoThink            bool    `yaml:"-" json:"-"` // set by --no-think
 }
 
 // FilterConfig contains file filtering rules
