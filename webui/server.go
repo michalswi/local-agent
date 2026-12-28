@@ -60,6 +60,7 @@ type StatusResponse struct {
 	SessionPrompt    string            `json:"sessionPrompt,omitempty"`
 	HasSessionPrompt bool              `json:"hasSessionPrompt"`
 	IsThinking       bool              `json:"isThinking"`
+	ThinkingEnabled  bool              `json:"thinkingEnabled"`
 	IsProcessing     bool              `json:"isProcessing"`
 	Revision         uint64            `json:"revision"`
 	Progress         *session.Progress `json:"progress,omitempty"`
@@ -104,6 +105,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/progress", s.handleProgress)
 	mux.HandleFunc("/api/stop", s.handleStop)
 	mux.HandleFunc("/api/changedir", s.handleChangeDir)
+	mux.HandleFunc("/api/thinking", s.handleThinking)
 
 	return localOnly(mux)
 }
@@ -127,6 +129,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		SessionPrompt:    sessionPrompt,
 		HasSessionPrompt: sessionPrompt != "",
 		IsThinking:       s.state.Client().Thinking(),
+		ThinkingEnabled:  s.state.ThinkingEnabled(),
 		IsProcessing:     s.state.Running(),
 		Revision:         s.state.Revision(),
 	}
@@ -366,6 +369,26 @@ func (s *Server) handleFocus(w http.ResponseWriter, r *http.Request) {
 	sendMessage(w, s.state.Reply(fmt.Sprintf("🎯 Focus set to: %s", matched)))
 }
 
+func (s *Server) handleThinking(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Enabled == nil {
+		sendError(w, "Invalid request")
+		return
+	}
+
+	s.state.SetThinking(*req.Enabled)
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(ChatResponse{Success: true})
+}
+
 func (s *Server) handleSessionPrompt(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -397,6 +420,11 @@ func (s *Server) handleSessionPrompt(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCommand(input string) string {
+	// Commands are single lines; a multi-line message is always a question.
+	if strings.Contains(strings.TrimSpace(input), "\n") {
+		return ""
+	}
+
 	lower := strings.ToLower(strings.TrimSpace(input))
 
 	switch {

@@ -108,6 +108,10 @@ The terminal and Web UI share one session: conversation history, model, focus, d
 
 **Tokens per second:** each file's header shows its generation speed (e.g. `23.4 tok/s`): output tokens divided by generation time, as reported by Ollama. Large files are averaged over their parts. With concurrent files, each value is that request's own speed.
 
+**Web UI input:** `Enter` sends and `Shift+Enter` adds a new line. `↑`/`↓` walk through earlier questions once the cursor is at the start of the text. A multi-line message is always treated as a question, never as a command.
+
+**Thinking button:** In Web UI, click **🧠 thinking** in the header to turn reasoning on or off for both UIs, starting with the next question. It shows `on`, `off`, or `auto` when the model's own default applies.
+
 **Dir button:** In Web UI, click **Dir** (next to Stop) to change the working directory at runtime — overrides the `--dir` flag. The directory is rescanned immediately and the file count updates in the header.
 
 **Clear button:** In Web UI, click **Clear** (next to Dir) to delete all visible chat messages, after a confirmation prompt.
@@ -117,7 +121,7 @@ The terminal and Web UI share one session: conversation history, model, focus, d
 
 Thinking is **on by default** for thinking models, in both standard and interactive mode. The app requests it explicitly for Gemma4 and Qwen3.5; for other models Ollama's own default applies. Interactive mode shows the reasoning in a collapsible block, while standard mode prints only the answer.
 
-Use `--no-think` to disable it for the whole run, including after `model <name>` switches. Answers are usually faster without it.
+Use `--no-think` to disable it from the start, including after `model <name>` switches. In interactive mode the Web UI's thinking button can change it at runtime. Answers are usually faster without it.
 
 ```bash
 ./local-agent -dir ./myproject -task "find security issues" --no-think

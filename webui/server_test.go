@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -66,6 +67,31 @@ func TestLocalOnly(t *testing.T) {
 		if rec.Code != tt.want {
 			t.Errorf("host %q origin %q: got %d, want %d", tt.host, tt.origin, rec.Code, tt.want)
 		}
+	}
+}
+
+func TestThinkingToggle(t *testing.T) {
+	s, state := newTestServer("http://localhost:1")
+	handler := s.handler()
+
+	if rec := post(handler, "/api/thinking", `{}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("missing value: got %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+	for _, enabled := range []bool{false, true} {
+		post(handler, "/api/thinking", fmt.Sprintf(`{"enabled":%t}`, enabled))
+		post(handler, "/api/chat", `{"message":"model gemma4:e2b"}`) // must keep the setting
+		if state.ThinkingEnabled() != enabled || state.Client().Thinking() != enabled {
+			t.Errorf("enabled=%t: setting %t, client %t", enabled, state.ThinkingEnabled(), state.Client().Thinking())
+		}
+	}
+}
+
+func TestMultiLineMessageIsNotACommand(t *testing.T) {
+	s, state := newTestServer("http://localhost:1")
+
+	post(s.handler(), "/api/chat", `{"message":"Model the data flow:\nstep by step"}`)
+	if model := state.Model(); model != "test" {
+		t.Errorf("model = %q after a multi-line question", model)
 	}
 }
 

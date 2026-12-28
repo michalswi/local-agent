@@ -169,9 +169,29 @@ func (s *State) SetModel(model string) string {
 	defer s.mu.Unlock()
 	old := s.client.GetModel()
 	s.cfg.LLM.Model = model
+	s.replaceClientLocked(model)
+	return old
+}
+
+// ThinkingEnabled reports whether reasoning is allowed; Client().Thinking()
+// tells whether the current model is explicitly asked for it.
+func (s *State) ThinkingEnabled() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return !s.cfg.LLM.NoThink
+}
+
+// SetThinking turns reasoning on or off for both UIs, starting with the next run.
+func (s *State) SetThinking(enabled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg.LLM.NoThink = !enabled
+	s.replaceClientLocked(s.client.GetModel())
+}
+
+func (s *State) replaceClientLocked(model string) {
 	s.client = llm.NewOllamaClient(s.cfg.LLM.Endpoint, model, s.cfg.LLM.Timeout, s.cfg.LLM.CACert, s.cfg.LLM.InsecureSkipVerify, s.cfg.LLM.NoThink)
 	s.notifyLocked()
-	return old
 }
 
 // SetScan installs a new scan of directory. A focused file that is no longer part

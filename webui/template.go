@@ -148,6 +148,19 @@ const htmlTemplate = `<!DOCTYPE html>
 
         .theme-toggle:hover { background: var(--border-color); transform: scale(1.06); }
 
+        #thinkingToggle {
+            background: transparent;
+            border: 1px solid var(--border-color);
+            border-radius: 20px;
+            padding: 0.15rem 0.6rem;
+            font: inherit;
+            color: var(--text-secondary);
+            cursor: pointer;
+        }
+
+        #thinkingToggle.on { color: var(--reasoning-color); border-color: var(--reasoning-color); font-weight: 600; }
+        #thinkingToggle:disabled { cursor: not-allowed; opacity: 0.45; }
+
         /* ── Chat area ───────────────────────────────────────── */
         .chat-container {
             flex: 1;
@@ -296,11 +309,14 @@ const htmlTemplate = `<!DOCTYPE html>
             gap: 0.6rem;
             max-width: 900px;
             margin: 0 auto;
-            align-items: center;
+            align-items: flex-end;
         }
 
         #messageInput {
             flex: 1;
+            resize: none;
+            max-height: 160px;
+            overflow-y: auto;
             background: var(--bg-input);
             border: 1.5px solid var(--border-color);
             border-radius: 22px;
@@ -727,8 +743,8 @@ const htmlTemplate = `<!DOCTYPE html>
                     <span class="status-label">focus</span>
                     <span id="focusedPath">-</span>
                 </div>
-                <div class="status-item" id="thinkingIndicator" style="display:none;">
-                    <span style="color:var(--reasoning-color);font-weight:600;">🧠 thinking</span>
+                <div class="status-item">
+                    <button type="button" id="thinkingToggle">🧠 thinking</button>
                 </div>
                 <div class="status-item" id="sessionPromptIndicator" style="display:none;">
                     <span style="color:#30d158;font-weight:600;">● prompt</span>
@@ -762,19 +778,19 @@ const htmlTemplate = `<!DOCTYPE html>
             </div>
         </details>
         <div class="input-wrapper">
-            <input
-                type="text"
+            <textarea
                 id="messageInput"
+                rows="1"
                 placeholder="Ask about…"
                 autocomplete="off"
-            />
+            ></textarea>
             <button id="sendButton">Send</button>
             <button id="stopButton" disabled>Stop</button>
             <button id="dirButton" title="Change working directory">Dir</button>
             <button id="clearButton" title="Clear conversation">Clear</button>
         </div>
         <div class="commands-hint">
-            type <code>help</code> for commands
+            type <code>help</code> for commands · <code>Shift+Enter</code> new line · <code>↑</code> <code>↓</code> earlier questions
         </div>
     </div>
 
@@ -792,6 +808,7 @@ const htmlTemplate = `<!DOCTYPE html>
     <script>
         const chatContainer = document.getElementById('chatContainer');
         const messageInput = document.getElementById('messageInput');
+        const thinkingToggle = document.getElementById('thinkingToggle');
         const sendButton = document.getElementById('sendButton');
         const stopButton = document.getElementById('stopButton');
         const dirButton = document.getElementById('dirButton');
@@ -814,6 +831,9 @@ const htmlTemplate = `<!DOCTYPE html>
         let isThinkingModel = false;
         let sessionPromptDirty = false;
         let _revision = null; // history revision last loaded
+        let _questions = [];  // earlier user messages, oldest first
+        let _historyIndex = null; // position while recalling them, else null
+        let _draft = '';
         let _processingViaPoll = false; // true when processing detected via status poll (refresh/other tab)
         let sessionPromptActiveOnServer = false;
         let sessionPromptAttachedFileName = '';
@@ -878,10 +898,6 @@ const htmlTemplate = `<!DOCTYPE html>
                 document.getElementById('model').textContent = data.model;
                 document.getElementById('totalFiles').textContent = data.totalFiles;
                 isThinkingModel = data.isThinking || false;
-                const thinkingIndicator = document.getElementById('thinkingIndicator');
-                if (thinkingIndicator) {
-                    thinkingIndicator.style.display = isThinkingModel ? 'flex' : 'none';
-                }
                 
                 if (data.focusedPath) {
                     document.getElementById('focusedPath').textContent = data.focusedPath;
@@ -963,9 +979,76 @@ const htmlTemplate = `<!DOCTYPE html>
                 if (data.progress) {
                     showPartialResults(data.progress);
                 }
+                showThinkingSetting(!!data.thinkingEnabled);
             } catch (error) {
                 console.error('Failed to load status:', error);
             }
+        }
+
+        function showThinkingSetting(enabled) {
+            const state = !enabled ? 'off' : isThinkingModel ? 'on' : 'auto';
+            thinkingToggle.dataset.enabled = enabled;
+            thinkingToggle.textContent = '🧠 thinking ' + state;
+            thinkingToggle.title = state === 'auto'
+                ? "This model's own default applies. Click to turn thinking off."
+                : 'Click to turn thinking ' + (enabled ? 'off' : 'on') + '.';
+            thinkingToggle.classList.toggle('on', isThinkingModel);
+            thinkingToggle.disabled = isProcessing;
+        }
+
+        async function toggleThinking() {
+            const enable = thinkingToggle.dataset.enabled !== 'true';
+            thinkingToggle.disabled = true;
+            try {
+                const response = await fetch('/api/thinking', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: enable }),
+                });
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+            } catch (error) {
+                addMessage('assistant', '❌ Failed to change thinking: ' + error.message, new Date().toISOString());
+            }
+            await loadStatus();
+        }
+
+        function resizeInput() {
+            messageInput.style.height = 'auto';
+            const border = messageInput.offsetHeight - messageInput.clientHeight;
+            messageInput.style.height = (messageInput.scrollHeight + border) + 'px';
+        }
+
+        function setInput(text) {
+            messageInput.value = text;
+            resizeInput();
+            messageInput.setSelectionRange(text.length, text.length);
+        }
+
+        // Arrow keys walk through earlier questions once the caret cannot move
+        // further within the text. The unsent draft comes back past the newest one.
+        function recallQuestion(e) {
+            const { value, selectionStart, selectionEnd } = messageInput;
+            if (e.key === 'ArrowUp') {
+                const atEdge = _historyIndex === null
+                    ? selectionStart === 0 && selectionEnd === 0
+                    : !value.slice(0, selectionStart).includes('\n');
+                if (!atEdge || !_questions.length) return;
+                if (_historyIndex === null) {
+                    _draft = value;
+                    _historyIndex = _questions.length;
+                }
+                _historyIndex = Math.max(Math.min(_historyIndex, _questions.length) - 1, 0);
+                setInput(_questions[_historyIndex]);
+            } else {
+                if (_historyIndex === null || value.slice(selectionEnd).includes('\n')) return;
+                if (_historyIndex + 1 < _questions.length) {
+                    setInput(_questions[++_historyIndex]);
+                } else {
+                    _historyIndex = null;
+                    setInput(_draft);
+                }
+            }
+            e.preventDefault();
         }
 
         // Bring the chat in line with the server history. Only new messages are
@@ -974,6 +1057,8 @@ const htmlTemplate = `<!DOCTYPE html>
             try {
                 const response = await fetch('/api/messages');
                 const messages = await response.json();
+                _questions = messages.filter(msg => msg.role === 'user').map(msg => msg.content)
+                    .filter((question, i, all) => question !== all[i - 1]);
                 const keys = messages.map(msg => msg.role + '|' + msg.timestamp);
                 let shown = Array.from(chatContainer.querySelectorAll(':scope > [data-key]'));
                 const matches = i => !!shown[i] && shown[i].dataset.key === keys[i];
@@ -1709,6 +1794,7 @@ const htmlTemplate = `<!DOCTYPE html>
             messageInput.disabled = true;
             dirButton.disabled = true;
             clearButton.disabled = true;
+            thinkingToggle.disabled = true;
             _activeFiles.clear();
             _doneFiles.clear();
             _renderActiveList();
@@ -1716,6 +1802,8 @@ const htmlTemplate = `<!DOCTYPE html>
             // Add user message
             addMessage('user', message, new Date().toISOString());
             messageInput.value = '';
+            _historyIndex = null;
+            resizeInput();
             forceScrollToBottom();
 
             showLoading();
@@ -1795,6 +1883,7 @@ const htmlTemplate = `<!DOCTYPE html>
                 messageInput.disabled = false;
                 dirButton.disabled = false;
                 clearButton.disabled = false;
+                thinkingToggle.disabled = false;
                 messageInput.focus();
                 _activeFiles.clear();
                 _doneFiles.clear();
@@ -1955,11 +2044,22 @@ const htmlTemplate = `<!DOCTYPE html>
         if (sessionPromptClearButton) {
             sessionPromptClearButton.addEventListener('click', clearSessionPrompt);
         }
-        messageInput.addEventListener('keypress', (e) => {
+        messageInput.addEventListener('keydown', (e) => {
+            if (e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || e.isComposing) {
+                return; // Shift+Enter inserts a new line
+            }
             if (e.key === 'Enter') {
+                e.preventDefault();
                 sendMessage();
+            } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                recallQuestion(e);
             }
         });
+        messageInput.addEventListener('input', () => {
+            _historyIndex = null;
+            resizeInput();
+        });
+        thinkingToggle.addEventListener('click', toggleThinking);
 
         // Initialize
         restoreSessionPromptAttachedFile();

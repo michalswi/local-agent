@@ -33,6 +33,7 @@ Returns the current agent status.
   "sessionPrompt": "",
   "hasSessionPrompt": false,
   "isThinking": false,
+  "thinkingEnabled": true,
   "isProcessing": false,
   "revision": 3
 }
@@ -46,7 +47,8 @@ Returns the current agent status.
 | `focusedPath` | string | Currently focused file (omitted when not set) |
 | `sessionPrompt` | string | Active per-session prompt instructions (omitted when not set) |
 | `hasSessionPrompt` | boolean | Whether a session prompt is currently applied |
-| `isThinking` | boolean | Whether requests use reasoning mode: a Qwen3.5/Gemma4 model and no `--no-think` |
+| `isThinking` | boolean | Whether requests explicitly use reasoning mode: thinking enabled and a Qwen3.5/Gemma4 model |
+| `thinkingEnabled` | boolean | The thinking setting (`--no-think` or `POST /api/thinking`). When true for other models, Ollama's default applies |
 | `isProcessing` | boolean | Whether an analysis run (from either UI) is currently in progress |
 | `revision` | number | Changes whenever the conversation history does |
 | `progress` | object | Live progress snapshot, present only while `isProcessing` is true (`active`, `done`, `results`, `statusText`, `runStartMs`). `results` lists `{name, content, speed}` for each finished file |
@@ -262,6 +264,30 @@ Changes the working directory at runtime, overriding `--dir`. Triggers an immedi
 
 ---
 
+### `POST /api/thinking`
+
+Turns reasoning on or off for both UIs, starting with the next run.
+
+**Request**
+
+```json
+{
+  "enabled": false
+}
+```
+
+**Response**
+
+```json
+{
+  "success": true
+}
+```
+
+A request without `enabled` is refused with `400`.
+
+---
+
 ### `GET /api/progress`
 
 Server-Sent Events (SSE) stream that emits progress messages during LLM analysis.
@@ -367,6 +393,11 @@ curl -s -X POST http://localhost:5050/api/session-prompt \
 
 # Stop an in-flight analysis
 curl -s -X POST http://localhost:5050/api/stop | jq .
+
+# Turn thinking off
+curl -s -X POST http://localhost:5050/api/thinking \
+  -H "Content-Type: application/json" \
+  -d '{"enabled": false}' | jq .
 
 # Change the working directory
 curl -s -X POST http://localhost:5050/api/changedir \
