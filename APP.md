@@ -46,13 +46,14 @@ A user provides a directory and a task (e.g. "find security issues"). The agent 
 | `--https` | unset | PEM file (cert + key) to serve the Web UI over HTTPS |
 | `--dry-run` | `false` | List filtered files without analyzing |
 | `--no-detect-secrets` | `false` | Disable secret/sensitive content detection for this run |
+| `--no-think` | `false` | Disable model thinking/reasoning for this run (on by default; flag only, no YAML or env setting) |
 | `--version`, `--health`, `--list-models`, `--interactive` | — | Print version / check LLM connectivity / list models / start interactive mode, then exit (except `--interactive`) |
 
 Precedence for the Ollama endpoint: built-in default → `OLLAMA_URL` (config default) → YAML `llm.endpoint` → `--host` flag (highest). `llm.ca_cert` / `llm.insecure_skip_verify` follow the same default-from-env, override-via-YAML pattern but have no CLI flag.
 
 All Ollama requests go through a shared `*http.Client` built once in `llm.NewOllamaClient` (see [llm/client.go](llm/client.go)). If the endpoint uses plain HTTP to a non-loopback host, a startup warning is printed since prompts and file contents would cross the network unencrypted and readable/alterable by a network attacker; use `https://` (optionally with `OLLAMA_CA_CERT`) or an encrypted tunnel instead. A second warning is printed when `OLLAMA_INSECURE_SKIP_VERIFY` is enabled.
 
-The application sends non-streaming chat requests (`stream: false`). Thinking mode is used automatically for models identified as Qwen3.5 or Gemma4 (`llm.IsThinkingModel`); the reasoning block is stripped from the visible response and returned separately as `ThinkingContent`.
+The application sends non-streaming chat requests (`stream: false`). Thinking mode is on by default and requested explicitly (`think: true`) for models identified as Qwen3.5 or Gemma4 (`OllamaClient.Thinking`) in standalone and interactive mode; other models get Ollama's default. The reasoning block is stripped from the visible response and returned separately as `ThinkingContent`. `--no-think` sends `think: false` on every request, whatever the model.
 
 ## Scan and Filter Pipeline
 

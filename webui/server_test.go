@@ -26,7 +26,7 @@ func newTestServer(ollamaURL string, names ...string) (*Server, *session.State) 
 			IsReadable: true,
 		})
 	}
-	client := llm.NewOllamaClient(ollamaURL, "test", 10, "", false)
+	client := llm.NewOllamaClient(ollamaURL, "test", 10, "", false, false)
 	state := session.New(cfg, client, ".", scan, "", "welcome")
 	return NewServer(state, cfg), state
 }

@@ -18,7 +18,6 @@ import (
 	"local-agent/analyzer"
 	"local-agent/config"
 	"local-agent/filter"
-	"local-agent/llm"
 	"local-agent/session"
 	"local-agent/sessionlog"
 	"local-agent/types"
@@ -127,7 +126,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		FocusedPath:      s.state.Focus(),
 		SessionPrompt:    sessionPrompt,
 		HasSessionPrompt: sessionPrompt != "",
-		IsThinking:       llm.IsThinkingModel(model),
+		IsThinking:       s.state.Client().Thinking(),
 		IsProcessing:     s.state.Running(),
 		Revision:         s.state.Revision(),
 	}
@@ -643,7 +642,7 @@ func (s *Server) processQuestion(ctx context.Context, question string, files []*
 		task := fmt.Sprintf("Analyze the file '%s'. %s", file.RelPath, effectiveQuestion)
 		var resp *types.AnalysisResponse
 		var err error
-		if llm.IsThinkingModel(client.GetModel()) {
+		if client.Thinking() {
 			resp, err = client.AnalyzeThinkingWithContext(ctx, task, content, s.cfg.LLM.Temperature)
 		} else {
 			resp, err = client.AnalyzeWithContext(ctx, task, content, s.cfg.LLM.Temperature)

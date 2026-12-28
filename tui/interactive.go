@@ -230,7 +230,8 @@ func (m InteractiveModel) View() string {
 	if focus := m.state.Focus(); focus != "" {
 		headerParts = append(headerParts, metadataStyle.Render("focus: "+focus))
 	}
-	if llm.IsThinkingModel(model) {
+	thinking := m.state.Client().Thinking()
+	if thinking {
 		headerParts = append(headerParts, thinkingStyle.Render("thinking"))
 	}
 	header := headerStyle.Render(strings.Join(headerParts, "  ·  "))
@@ -249,7 +250,7 @@ func (m InteractiveModel) View() string {
 	// ── Input / Processing area ───────────────────────────────────
 	if m.busy() {
 		indicator := processingStyle.Render("⏳  Processing…")
-		if llm.IsThinkingModel(model) {
+		if thinking {
 			indicator = thinkingStyle.Render("🧠  Reasoning…")
 		}
 		progressLines := m.processingProgress
@@ -589,7 +590,7 @@ func (m InteractiveModel) processQuestion(ctx context.Context, finish func(), qu
 // Simple helper to generate progress info that will be shown in processing area
 func (m InteractiveModel) generateProcessingStatus(filesPtrs []*types.FileInfo) []string {
 	var messages []string
-	if llm.IsThinkingModel(m.state.Model()) {
+	if m.state.Client().Thinking() {
 		messages = append(messages, "🧠 Thinking mode enabled")
 	}
 	messages = append(messages, "📦 Processing files individually (one request per file)")
@@ -747,7 +748,7 @@ func (m InteractiveModel) processSequentiallyForInteractive(ctx context.Context,
 			break
 		}
 		fileName := batch[0].RelPath
-		if progressCh != nil && llm.IsThinkingModel(client.GetModel()) {
+		if progressCh != nil && client.Thinking() {
 			progressCh <- fmt.Sprintf("Analyzing: %s", fileName)
 		}
 
@@ -804,7 +805,7 @@ func (m InteractiveModel) processConcurrentlyForInteractive(ctx context.Context,
 					results <- batchResultInteractive{batchNum: job.batchNum, err: err}
 					continue
 				}
-				if progressCh != nil && llm.IsThinkingModel(client.GetModel()) {
+				if progressCh != nil && client.Thinking() {
 					progressCh <- fmt.Sprintf("Analyzing: %s", job.batch[0].RelPath)
 				}
 				response, err := m.processBatchForInteractive(ctx, client, job.batch, question, analyzerEngine)
@@ -925,7 +926,7 @@ func (m InteractiveModel) processBatchForInteractive(ctx context.Context, client
 		actualQuestion = fmt.Sprintf("Analyze the file '%s'. %s", batch[0].RelPath, question)
 	}
 
-	if llm.IsThinkingModel(client.GetModel()) {
+	if client.Thinking() {
 		return client.AnalyzeThinkingWithContext(ctx, actualQuestion, content, m.cfg.LLM.Temperature)
 	}
 	return client.AnalyzeWithContext(ctx, actualQuestion, content, m.cfg.LLM.Temperature)

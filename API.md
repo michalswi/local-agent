@@ -46,7 +46,7 @@ Returns the current agent status.
 | `focusedPath` | string | Currently focused file (omitted when not set) |
 | `sessionPrompt` | string | Active per-session prompt instructions (omitted when not set) |
 | `hasSessionPrompt` | boolean | Whether a session prompt is currently applied |
-| `isThinking` | boolean | Whether the active model is a thinking/reasoning model (Qwen3.5/Gemma4) |
+| `isThinking` | boolean | Whether requests use reasoning mode: a Qwen3.5/Gemma4 model and no `--no-think` |
 | `isProcessing` | boolean | Whether an analysis run (from either UI) is currently in progress |
 | `revision` | number | Changes whenever the conversation history does |
 | `progress` | object | Live progress snapshot, present only while `isProcessing` is true (`active`, `done`, `results`, `statusText`, `runStartMs`). `results` lists `{name, content, speed}` for each finished file |
@@ -305,6 +305,7 @@ Flags:
   --https <cert.pem>    Serve the Web UI over HTTPS (PEM with cert + key)
   --dry-run             List matched files without running analysis
   --no-detect-secrets   Disable secret/sensitive content detection
+  --no-think            Disable model thinking/reasoning (enabled by default)
   --health              Check LLM connectivity
   --list-models         List available LLM models
   --version             Show version

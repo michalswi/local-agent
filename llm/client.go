@@ -35,7 +35,7 @@ type ChatRequest struct {
 	Stream      bool      `json:"stream"`
 	Temperature float64   `json:"temperature,omitempty"`
 	MaxTokens   int       `json:"max_tokens,omitempty"`
-	Think       bool      `json:"think,omitempty"`
+	Think       *bool     `json:"think,omitempty"` // nil leaves Ollama's default
 }
 
 // Message represents a chat message
@@ -65,19 +65,27 @@ type OllamaClient struct {
 	model      string
 	httpClient *http.Client
 	timeout    time.Duration
+	noThink    bool
 }
 
 // NewOllamaClient creates a new Ollama client. caCertPath and insecureSkipVerify
 // configure TLS trust for HTTPS endpoints (e.g. behind a TLS-terminating proxy);
-// insecureSkipVerify takes precedence over caCertPath when both are set.
-func NewOllamaClient(endpoint, model string, timeout int, caCertPath string, insecureSkipVerify bool) *OllamaClient {
+// insecureSkipVerify takes precedence over caCertPath when both are set. noThink
+// disables reasoning on every request.
+func NewOllamaClient(endpoint, model string, timeout int, caCertPath string, insecureSkipVerify, noThink bool) *OllamaClient {
 	d := time.Duration(timeout) * time.Second
 	return &OllamaClient{
 		endpoint:   endpoint,
 		model:      model,
 		httpClient: newOllamaHTTPClient(d, caCertPath, insecureSkipVerify),
 		timeout:    d,
+		noThink:    noThink,
 	}
+}
+
+// Thinking reports whether requests to the current model use reasoning mode.
+func (c *OllamaClient) Thinking() bool {
+	return !c.noThink && IsThinkingModel(c.model)
 }
 
 // newOllamaHTTPClient builds the HTTP client used for all requests to Ollama.
@@ -130,6 +138,12 @@ func (c *OllamaClient) ChatWithContext(ctx context.Context, request *ChatRequest
 
 	// Ensure stream is false (we want complete responses)
 	request.Stream = false
+
+	// Omitting the field is not enough: Ollama thinks by default on capable models.
+	if c.noThink {
+		off := false
+		request.Think = &off
+	}
 
 	// Marshal request
 	jsonData, err := json.Marshal(request)
@@ -282,6 +296,10 @@ func (c *OllamaClient) AnalyzeThinkingWithContext(ctx context.Context, task stri
 		ctx = context.Background()
 	}
 
+	if c.noThink {
+		return c.AnalyzeWithContext(ctx, task, filesContent, temperature)
+	}
+
 	startTime := time.Now()
 
 	systemContent := systemPrompt
@@ -299,11 +317,12 @@ func (c *OllamaClient) AnalyzeThinkingWithContext(ctx context.Context, task stri
 		Content: fmt.Sprintf("**Task:** %s\n\nPlease complete this task based on the following files:\n\n%s", task, filesContent),
 	}
 
+	think := true
 	request := &ChatRequest{
 		Model:       c.model,
 		Messages:    []Message{systemMessage, userMessage},
 		Temperature: temperature,
-		Think:       true,
+		Think:       &think,
 	}
 
 	response, err := c.ChatWithContext(ctx, request)
@@ -399,7 +418,7 @@ func (c *OllamaClient) AnalyzeWithContext(ctx context.Context, task string, file
 
 	// Build analysis response
 	analysisResp := &types.AnalysisResponse{
-		Response:       response.Message.Content,
+		Response:       stripThinkingContent(response.Message.Content, c.model),
 		Model:          response.Model,
 		TokensUsed:     response.PromptEvalCount + response.EvalCount,
 		Duration:       time.Since(startTime),

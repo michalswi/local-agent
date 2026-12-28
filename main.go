@@ -63,6 +63,7 @@ func main() {
 		httpsCert       = flag.String("https", "", "Path to a PEM file (certificate + private key) to serve the Web UI over HTTPS")
 		dryRun          = flag.Bool("dry-run", false, "List files without analyzing")
 		noDetectSecrets = flag.Bool("no-detect-secrets", false, "Disable secret/sensitive content detection")
+		noThink         = flag.Bool("no-think", false, "Disable model thinking/reasoning (enabled by default)")
 
 		showVersion = flag.Bool("version", false, "Show version")
 		checkHealth = flag.Bool("health", false, "Check LLM connectivity")
@@ -107,8 +108,10 @@ func main() {
 		cfg.Security.DetectSecrets = false
 	}
 
+	cfg.LLM.NoThink = *noThink
+
 	// Initialize LLM client
-	llmClient := llm.NewOllamaClient(cfg.LLM.Endpoint, cfg.LLM.Model, cfg.LLM.Timeout, cfg.LLM.CACert, cfg.LLM.InsecureSkipVerify)
+	llmClient := llm.NewOllamaClient(cfg.LLM.Endpoint, cfg.LLM.Model, cfg.LLM.Timeout, cfg.LLM.CACert, cfg.LLM.InsecureSkipVerify, cfg.LLM.NoThink)
 	warnIfInsecureOllamaURL(cfg.LLM.Endpoint)
 	warnIfInsecureOllamaTLS(cfg.LLM.InsecureSkipVerify)
 
@@ -594,6 +597,9 @@ func processBatch(batch []*types.FileInfo, task string, cfg *config.Config, llmC
 		actualTask = fmt.Sprintf("Analyze the file '%s'. %s", batch[0].RelPath, task)
 	}
 
+	if llmClient.Thinking() {
+		return llmClient.AnalyzeThinking(actualTask, content, cfg.LLM.Temperature)
+	}
 	return llmClient.Analyze(actualTask, content, cfg.LLM.Temperature)
 }
 

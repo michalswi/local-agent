@@ -169,7 +169,7 @@ func (s *State) SetModel(model string) string {
 	defer s.mu.Unlock()
 	old := s.client.GetModel()
 	s.cfg.LLM.Model = model
-	s.client = llm.NewOllamaClient(s.cfg.LLM.Endpoint, model, s.cfg.LLM.Timeout, s.cfg.LLM.CACert, s.cfg.LLM.InsecureSkipVerify)
+	s.client = llm.NewOllamaClient(s.cfg.LLM.Endpoint, model, s.cfg.LLM.Timeout, s.cfg.LLM.CACert, s.cfg.LLM.InsecureSkipVerify, s.cfg.LLM.NoThink)
 	s.notifyLocked()
 	return old
 }

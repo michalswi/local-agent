@@ -113,6 +113,17 @@ The terminal and Web UI share one session: conversation history, model, focus, d
 **Clear button:** In Web UI, click **Clear** (next to Dir) to delete all visible chat messages, after a confirmation prompt.
 
 
+## 🧠 Thinking / Reasoning
+
+Thinking is **on by default** for thinking models, in both standard and interactive mode. The app requests it explicitly for Gemma4 and Qwen3.5; for other models Ollama's own default applies. Interactive mode shows the reasoning in a collapsible block, while standard mode prints only the answer.
+
+Use `--no-think` to disable it for the whole run, including after `model <name>` switches. Answers are usually faster without it.
+
+```bash
+./local-agent -dir ./myproject -task "find security issues" --no-think
+./local-agent -dir ./myproject --interactive --no-think
+```
+
 ## 🔧 Ollama Setup
 
 Connect to a remote or HTTPS-secured Ollama instance via environment variables (as an alternative to `--host`):

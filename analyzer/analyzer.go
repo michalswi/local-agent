@@ -326,7 +326,7 @@ func (a *Analyzer) AnalyzeLargeFile(ctx context.Context, client *llm.OllamaClien
 		return a.validator.SanitizeContent(text)
 	}
 
-	isThinking := llm.IsThinkingModel(client.GetModel())
+	isThinking := client.Thinking()
 	total := len(file.Chunks)
 
 	var chunkAnswers []string
